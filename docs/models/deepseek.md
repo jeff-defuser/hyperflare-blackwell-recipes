@@ -85,9 +85,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     and live `flare run` qualification on SM121 and SM120 remains open in
     [docs/TODO.txt](../TODO.txt).
   - `--packed-prefill`: prepares up to four text-only `TerminalPrefill` shapes
-    (`W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded
+    by default (up to five on SM121 resident RoCE, adding `(8, 128, 256)`)
+    with `W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded
     decoder-suffix truncation; see
-    [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md)).
+    [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md).
   - `--vocabulary-parallel-sampling`: keeps proposal/verification probabilities
     on vocabulary-owning ranks (admits TP2, TP4, and TP6, plus TP3 on
     cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` supports TP3; also admits
