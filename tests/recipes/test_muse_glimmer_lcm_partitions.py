@@ -142,15 +142,21 @@ def _pack_nvfp4_cpu(
     )
 
 
-def _pack_tensor_fp8_cpu(weight_u8: torch.Tensor, output_scale: torch.Tensor) -> TensorFP8Weight:
+def _pack_tensor_fp8_cpu(
+    weight_u8: torch.Tensor,
+    output_scale: torch.Tensor,
+    block_scale: torch.Tensor | None = None,
+) -> TensorFP8Weight:
     out_features, in_features = weight_u8.shape
     values = weight_u8.view(torch.float8_e4m3fn).contiguous()
     scale_u8 = torch.full((out_features, in_features // 32), 127, dtype=torch.uint8)
     scale_mma = _swizzle_scale_mma_cpu(scale_u8, torch.float8_e8m0fnu)
+    if block_scale is None:
+        block_scale = torch.ones((out_features // 128, in_features // 128), dtype=torch.float32)
     packed = TensorFP8LinearWeight(
         values=values,
         scale_mma=scale_mma,
-        block_scale=torch.ones(1, dtype=torch.float32),
+        block_scale=block_scale.contiguous(),
         output_scale=output_scale.clone(),
         in_features=in_features,
         padded_in_features=in_features,
@@ -234,6 +240,11 @@ def _build_full_source(cfg: ModelConfig):
         "embedding": _det_bf16(1, (vocab, hidden)),
         "norm": _det_bf16(2, (hidden,)),
         "head_fp8": _det_u8(3, (vocab, hidden)),
+        "head_block_scale": torch.arange(
+            1, 1 + (vocab // 128) * (hidden // 128), dtype=torch.float32
+        ).reshape(vocab // 128, hidden // 128),
+        "head_nvfp4_w": _det_u8(5, (vocab, hidden // 2)),
+        "head_nvfp4_s": _det_u8(6, (vocab, hidden // 16)),
         "head_scale": torch.tensor([0.25], dtype=torch.float32),
         "head_bf16": _det_bf16(4, (vocab, hidden)),
         "layers": [],
@@ -326,10 +337,16 @@ def _build_rank_weights(
 
     v0, v1, width = cfg.vocabulary_partition(shard)
     if head_kind == "tensor_fp8":
-        head = _pack_tensor_fp8_cpu(src["head_fp8"][v0:v1], src["head_scale"])
+        head = _pack_tensor_fp8_cpu(
+            src["head_fp8"][v0:v1],
+            src["head_scale"],
+            block_scale=src["head_block_scale"][v0 // 128 : v1 // 128],
+        )
     elif head_kind == "mxfp8":
         head_s = torch.full((v1 - v0, cfg.hidden // 32), 127, dtype=torch.uint8)
         head = _pack_mxfp8_cpu(src["head_fp8"][v0:v1], head_s)
+    elif head_kind == "nvfp4":
+        head = _pack_nvfp4_cpu(src["head_nvfp4_w"][v0:v1], src["head_nvfp4_s"][v0:v1], src["head_scale"])
     elif head_kind == "bf16":
         head = src["head_bf16"][v0:v1].contiguous()
     else:
@@ -422,11 +439,16 @@ def _build_rank_weights(
         attention_conv=conv_dict,
         mlp_conv={"base": ds["conv_base"].clone(), "projection": ds["conv_proj"][c0:c1].contiguous()},
     )
+    draft_context_kv = (
+        GroupedLinearWeights(parts=(ctx_part,), widths=(2 * (dkv1 - dkv0),))
+        if cfg.draft.text.get("quantization_config") is not None
+        else ctx_part
+    )
     draft = DraftWeights(
         projection=proj,
         hidden_norm=ds["hidden_norm"].clone(),
         norm=ds["norm"].clone(),
-        context_kv=GroupedLinearWeights(parts=(ctx_part,), widths=(2 * (dkv1 - dkv0),)),
+        context_kv=draft_context_kv,
         layers=(dlayer,),
         selector={
             "projection": _det_bf16(250, (32, cfg.hidden)),
@@ -458,7 +480,7 @@ def _build_rank_weights(
 
 
 @pytest.mark.parametrize("draft_nvfp4", [True, False])
-@pytest.mark.parametrize("head_kind", ["tensor_fp8", "mxfp8", "bf16"])
+@pytest.mark.parametrize("head_kind", ["tensor_fp8", "mxfp8", "nvfp4", "bf16"])
 def test_muse_glimmer_lcm_tp1_tp2_byte_exact_reconstruction(draft_nvfp4: bool, head_kind: str):
     """TP1 and TP2 ranks produce bit-identical replicated blobs and LCM shard atoms."""
     cfg = _make_configs(draft_nvfp4=draft_nvfp4)
@@ -612,3 +634,46 @@ def test_muse_glimmer_lcm_draft_head_and_replicated_nvfp4_conv():
     assert lookup_partition(online_fc.values).to_dict()["kind"] == "opaque"
     assert lookup_partition(conv_nvfp4.values).to_dict()["kind"] == "replicated"
     assert lookup_partition(conv_nvfp4.scale_mma).to_dict()["kind"] == "replicated"
+
+
+def test_muse_glimmer_lcm_tensor_fp8_dim1_and_full_k_alignment():
+    """Column-sharded TensorFP8 partitions 2D block_scale and fails closed when full_k is unaligned."""
+    from hyperflare_recipes.recipes.muse_glimmer.weights import _annotate_linear_dim1
+
+    full_w = _det_u8(400, (256, 512))
+    full_bs = torch.arange(1, 1 + 2 * 4, dtype=torch.float32).reshape(2, 4)
+    scale = torch.tensor([0.5], dtype=torch.float32)
+
+    tp1 = _pack_tensor_fp8_cpu(full_w, scale, block_scale=full_bs)
+    _annotate_linear_dim1(tp1, 2, (0, 1), expected_k=512, full_k=512)
+    assert lookup_partition(tp1.input_scale).to_dict()["kind"] == "replicated"
+    assert lookup_partition(tp1.packed.values).to_dict()["kind"] == "partitioned"
+    assert lookup_partition(tp1.packed.scale_mma).to_dict()["kind"] == "partitioned"
+    assert lookup_partition(tp1.packed.block_scale).to_dict()["kind"] == "partitioned"
+    assert lookup_partition(tp1.packed.output_scale).to_dict()["kind"] == "replicated"
+
+    tp2_r0 = _pack_tensor_fp8_cpu(full_w[:, :256].contiguous(), scale, block_scale=full_bs[:, :2])
+    tp2_r1 = _pack_tensor_fp8_cpu(full_w[:, 256:].contiguous(), scale, block_scale=full_bs[:, 2:])
+    _annotate_linear_dim1(tp2_r0, 2, (0,), expected_k=256, full_k=512)
+    _annotate_linear_dim1(tp2_r1, 2, (1,), expected_k=256, full_k=512)
+    def _atoms(tensor: torch.Tensor) -> dict[int, bytes]:
+        raw = _raw_view_bytes(tensor)
+        part = lookup_partition(tensor).to_dict()
+        by_shard: dict[int, list[bytes]] = defaultdict(list)
+        for piece in part["parts"]:
+            by_shard[piece["shard_index"]].append(_extract_part_bytes(raw, piece))
+        return {idx: b"".join(chunks) for idx, chunks in by_shard.items()}
+
+    for attr in ("values", "scale_mma", "block_scale"):
+        assert _atoms(getattr(tp1.packed, attr)) == {
+            **_atoms(getattr(tp2_r0.packed, attr)),
+            **_atoms(getattr(tp2_r1.packed, attr)),
+        }
+
+    # Global K not divisible by lcm_shards * 128 must fail closed to Opaque for MXFP8/TensorFP8.
+    unaligned_w = _det_u8(401, (256, 384))
+    unaligned_s = torch.full((256, 384 // 32), 127, dtype=torch.uint8)
+    unaligned = _pack_mxfp8_cpu(unaligned_w, unaligned_s)
+    _annotate_linear_dim1(unaligned, 2, (0, 1), expected_k=384, full_k=384)
+    assert lookup_partition(unaligned.weight.values).to_dict()["kind"] == "opaque"
+    assert lookup_partition(unaligned.weight.scale_mma).to_dict()["kind"] == "opaque"

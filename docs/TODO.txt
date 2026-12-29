@@ -1345,7 +1345,7 @@
     evaluate unsharded global-scale quantization for online `draft_head` and
     BF16-to-NVFP4 draft projections (currently fail-closed `Opaque`, along with
     tail-padded vocabulary heads such as `vocab_size=202048`). CPU byte-exact
-    TP1/TP2 reconstruction tests pass on `main`, and a combined-stack SM121 GB10
+    TP1/TP2 reconstruction tests pass locally, and a combined-stack SM121 GB10
     unified `TP=1 + TP=2` export (`gb10-tp1+tp2-202612290049`) plus SM120 GB202
     cross-architecture relocation passed with 0 divergences (`25.39 GiB` vs
     `43.26 GiB` unannotated; 36 shard files / `20.50 GB` relocated). Close once

@@ -339,6 +339,17 @@ class GlimmerLoader(DirectWeightLoader):
         return LayerWeights(qkv, output, *norms, gate_up, down, k_scale=k_scale, v_scale=v_scale)
 
 
+def _unwrap_packed_tensor_fp8(linear):
+    """Unwrap TensorFP8Weight's ``packed`` payload and annotate its scalar ``input_scale``."""
+    packed = getattr(linear, "packed", None)
+    if packed is None:
+        return None
+    input_scale = getattr(linear, "input_scale", None)
+    if isinstance(input_scale, torch.Tensor):
+        annotate_partition(input_scale, Replicated() if input_scale.numel() == 1 else Opaque())
+    return packed
+
+
 def _annotate_linear_segments_dim0(
     linear,
     lcm_shards: int,
@@ -370,12 +381,8 @@ def _annotate_linear_segments_dim0(
             annotate_partition(linear, opaque)
         return
 
-    # TensorFP8Weight wraps TensorFP8LinearWeight in ``packed`` plus a scalar ``input_scale``.
-    packed = getattr(linear, "packed", None)
+    packed = _unwrap_packed_tensor_fp8(linear)
     if packed is not None:
-        input_scale = getattr(linear, "input_scale", None)
-        if isinstance(input_scale, torch.Tensor):
-            annotate_partition(input_scale, replicated)
         _annotate_linear_segments_dim0(packed, lcm_shards, shard_indices, segment_rows=segment_rows)
         return
 
@@ -384,6 +391,7 @@ def _annotate_linear_segments_dim0(
     scale_mma = getattr(inner, "scale_mma", None)
     scale_rows = getattr(inner, "scale_rows", None)
     values_tiled = getattr(inner, "values_tiled", None)
+    block_scale = getattr(inner, "block_scale", None)
     if values is None or scale_mma is None:
         _annotate_tree(linear, opaque)
         return
@@ -416,10 +424,13 @@ def _annotate_linear_segments_dim0(
     # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
     m_tiles = int(scale_mma.shape[2])
     tile_segments = tuple(rows // 128 for rows in segment_rows)
-    if (
+    tile_aligned = (
         unpadded
         and all(rows % (128 * count) == 0 for rows in segment_rows)
         and sum(tile_segments) == m_tiles
+    )
+    if (
+        tile_aligned
         and (scale_mma.numel() * scale_mma.element_size()) % m_tiles == 0
     ):
         annotate_partition(
@@ -428,12 +439,27 @@ def _annotate_linear_segments_dim0(
     else:
         annotate_partition(scale_mma, opaque)
 
+    # TensorFP8LinearWeight.block_scale is a contiguous 2D (m_tiles, k_tiles) float32 plane.
+    if isinstance(block_scale, torch.Tensor):
+        if (
+            tile_aligned
+            and block_scale.ndim == 2
+            and block_scale.is_contiguous()
+            and int(block_scale.shape[0]) == m_tiles
+        ):
+            annotate_partition(
+                block_scale,
+                _partition_segments_dim0(block_scale, lcm_shards, shard_indices, segment_units=tile_segments),
+            )
+        else:
+            annotate_partition(block_scale, opaque)
+
     if values_tiled is not None:
         annotate_partition(values_tiled, opaque)
-    for attr in ("global_scale", "activation_global_scale", "block_scale", "output_scale"):
+    for attr in ("global_scale", "activation_global_scale", "output_scale"):
         scalar = getattr(linear, attr, None)
         if isinstance(scalar, torch.Tensor):
-            annotate_partition(scalar, replicated)
+            annotate_partition(scalar, replicated if scalar.numel() == 1 else opaque)
 
 
 def _annotate_linear_dim1(
@@ -442,8 +468,9 @@ def _annotate_linear_dim1(
     shard_indices: tuple[int, ...],
     *,
     expected_k: int,
+    full_k: int | None = None,
 ) -> None:
-    """Annotate a column-sharded BF16, MXFP8, or NVFP4 linear projection."""
+    """Annotate a column-sharded BF16, TensorFP8, MXFP8, or NVFP4 linear projection."""
     count = len(shard_indices)
     opaque = Opaque()
     replicated = Replicated()
@@ -453,15 +480,22 @@ def _annotate_linear_dim1(
         return
 
     if isinstance(linear, torch.Tensor):
+        global_k_ok = full_k is None or full_k % lcm_shards == 0
         if (
             linear.ndim == 2
             and linear.is_contiguous()
             and int(linear.shape[1]) == expected_k
             and expected_k % count == 0
+            and global_k_ok
         ):
             annotate_partition(linear, partition_dim1(linear, lcm_shards, shard_indices))
         else:
             annotate_partition(linear, opaque)
+        return
+
+    packed = _unwrap_packed_tensor_fp8(linear)
+    if packed is not None:
+        _annotate_linear_dim1(packed, lcm_shards, shard_indices, expected_k=expected_k, full_k=full_k)
         return
 
     inner = getattr(linear, "weight", linear)
@@ -469,6 +503,7 @@ def _annotate_linear_dim1(
     scale_mma = getattr(inner, "scale_mma", None)
     scale_rows = getattr(inner, "scale_rows", None)
     values_tiled = getattr(inner, "values_tiled", None)
+    block_scale = getattr(inner, "block_scale", None)
     if values is None or scale_mma is None:
         _annotate_tree(linear, opaque)
         return
@@ -479,10 +514,14 @@ def _annotate_linear_dim1(
     k_local = k_storage * 2 if is_nvfp4 else k_storage
     in_features = int(getattr(linear, "in_features", k_local))
     padded_in_features = int(getattr(linear, "padded_in_features", k_local))
+    # One swizzled MMA k_tile spans 4 scale groups: 64 elements for NVFP4 (group 16) or 128 for MXFP8/TensorFP8.
+    k_tile_elems = 64 if is_nvfp4 else 128
+    global_k_ok = full_k is None or full_k % (lcm_shards * k_tile_elems) == 0
     is_unpadded = (
         padded_in_features == in_features
         and k_local == in_features
         and k_local == expected_k
+        and global_k_ok
     )
     if is_unpadded and values.is_contiguous() and k_storage % count == 0:
         annotate_partition(values, partition_dim1(values, lcm_shards, shard_indices))
@@ -501,8 +540,6 @@ def _annotate_linear_dim1(
         else:
             annotate_partition(scale_rows, opaque)
 
-    # One swizzled MMA k_tile spans 4 scale groups: 64 elements for NVFP4 (group 16) or 128 for MXFP8 (group 32).
-    k_tile_elems = 64 if is_nvfp4 else 128
     m_tiles = int(scale_mma.shape[2])
     if (
         is_unpadded
@@ -515,12 +552,25 @@ def _annotate_linear_dim1(
     else:
         annotate_partition(scale_mma, opaque)
 
+    if isinstance(block_scale, torch.Tensor):
+        if (
+            is_unpadded
+            and block_scale.ndim == 2
+            and block_scale.is_contiguous()
+            and int(block_scale.shape[0]) == m_tiles
+            and int(block_scale.shape[1]) * 128 == k_local
+            and int(block_scale.shape[1]) % count == 0
+        ):
+            annotate_partition(block_scale, partition_dim1(block_scale, lcm_shards, shard_indices))
+        else:
+            annotate_partition(block_scale, opaque)
+
     if values_tiled is not None:
         annotate_partition(values_tiled, opaque)
-    for attr in ("global_scale", "activation_global_scale", "block_scale", "output_scale"):
+    for attr in ("global_scale", "activation_global_scale", "output_scale"):
         scalar = getattr(linear, attr, None)
         if isinstance(scalar, torch.Tensor):
-            annotate_partition(scalar, replicated)
+            annotate_partition(scalar, replicated if scalar.numel() == 1 else opaque)
 
 
 def annotate_muse_glimmer_weights(weights: ModelWeights, *, lcm_shards: int | None) -> None:
@@ -577,7 +627,9 @@ def annotate_muse_glimmer_weights(weights: ModelWeights, *, lcm_shards: int | No
         _annotate_linear_segments_dim0(
             layer.qkv, lcm_shards, my_shards, segment_rows=(q_local, kv_local, kv_local, q_local)
         )
-        _annotate_linear_dim1(layer.output, lcm_shards, my_shards, expected_k=q_local)
+        _annotate_linear_dim1(
+            layer.output, lcm_shards, my_shards, expected_k=q_local, full_k=attn.heads * attn.key_dim
+        )
         annotate_partition(layer.input_norm, replicated)
         annotate_partition(layer.post_attention_norm, replicated)
         annotate_partition(layer.pre_feedforward_norm, replicated)
@@ -585,7 +637,9 @@ def annotate_muse_glimmer_weights(weights: ModelWeights, *, lcm_shards: int | No
         _annotate_linear_segments_dim0(
             layer.mlp_gate_up, lcm_shards, my_shards, segment_rows=(inter_local, inter_local)
         )
-        _annotate_linear_dim1(layer.mlp_down, lcm_shards, my_shards, expected_k=inter_local)
+        _annotate_linear_dim1(
+            layer.mlp_down, lcm_shards, my_shards, expected_k=inter_local, full_k=config.intermediate
+        )
         if layer.k_scale is not None:
             annotate_partition(layer.k_scale, replicated)
         if layer.v_scale is not None:
@@ -620,7 +674,14 @@ def annotate_muse_glimmer_weights(weights: ModelWeights, *, lcm_shards: int | No
         else:
             _annotate_tree(draft.projection, opaque)
 
-        if hasattr(draft.context_kv, "parts") and all(_draft_shareable(p) for p in draft.context_kv.parts):
+        if isinstance(draft.context_kv, torch.Tensor):
+            _annotate_linear_segments_dim0(
+                draft.context_kv,
+                lcm_shards,
+                my_shards,
+                segment_rows=(dkv_local, dkv_local) * len(draft.layers),
+            )
+        elif hasattr(draft.context_kv, "parts") and all(_draft_shareable(p) for p in draft.context_kv.parts):
             for part in draft.context_kv.parts:
                 _annotate_linear_segments_dim0(part, lcm_shards, my_shards, segment_rows=(dkv_local, dkv_local))
         else:
@@ -628,6 +689,8 @@ def annotate_muse_glimmer_weights(weights: ModelWeights, *, lcm_shards: int | No
 
         d = dc["dflash_config"]
         full_conv_rows = 2 * int(d["conv_kernel_size"]) * (int(dc["hidden_size"]) // int(d["conv_group_size"]))
+        dq_full = int(dc["num_attention_heads"]) * int(dc["head_dim"])
+        di_full = int(dc["intermediate_size"])
         for dlayer in draft.layers:
             if _draft_shareable(dlayer.qkv):
                 _annotate_linear_segments_dim0(
@@ -636,7 +699,9 @@ def annotate_muse_glimmer_weights(weights: ModelWeights, *, lcm_shards: int | No
             else:
                 _annotate_tree(dlayer.qkv, opaque)
             if _draft_shareable(dlayer.output):
-                _annotate_linear_dim1(dlayer.output, lcm_shards, my_shards, expected_k=dq_local)
+                _annotate_linear_dim1(
+                    dlayer.output, lcm_shards, my_shards, expected_k=dq_local, full_k=dq_full
+                )
             else:
                 _annotate_tree(dlayer.output, opaque)
             if _draft_shareable(dlayer.mlp.gate_up):
@@ -646,7 +711,9 @@ def annotate_muse_glimmer_weights(weights: ModelWeights, *, lcm_shards: int | No
             else:
                 _annotate_tree(dlayer.mlp.gate_up, opaque)
             if _draft_shareable(dlayer.mlp.down):
-                _annotate_linear_dim1(dlayer.mlp.down, lcm_shards, my_shards, expected_k=di_local)
+                _annotate_linear_dim1(
+                    dlayer.mlp.down, lcm_shards, my_shards, expected_k=di_local, full_k=di_full
+                )
             else:
                 _annotate_tree(dlayer.mlp.down, opaque)
             annotate_partition(dlayer.query_norm, replicated)
