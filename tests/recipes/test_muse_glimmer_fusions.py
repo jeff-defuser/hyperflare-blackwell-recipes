@@ -1747,3 +1747,101 @@ def test_nvfp4_grouped_conv_projection_parity_and_cudagraph_cuda():
     cos_out = torch.nn.functional.cosine_similarity(g_before.float().flatten(), ref_before.float().flatten(), dim=0).item()
     assert cos_coeff > 0.99, f"expected NVFP4 conv coeff cosine > 0.99, got {cos_coeff:.4f}"
     assert cos_out > 0.99, f"expected NVFP4 conv output cosine > 0.99, got {cos_out:.4f}"
+
+
+def test_muse_glimmer_mlp_activation_mode_policy_cpu(monkeypatch):
+    """Low-token decode selects auto (A16-admitting) MLP mode; high batches and prefill use quantized."""
+    from hyperflare_recipes.recipes.muse_glimmer.decoder import _mlp_activation_mode
+
+    # SM120 (GB202): auto through M=64, quantized above 64.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (12, 0))
+    cuda_dev = torch.device("cuda", 0)
+    for m in (1, 2, 4, 8, 16, 32, 64):
+        assert _mlp_activation_mode(m, cuda_dev) == "auto"
+    for m in (65, 128, 256, 2048):
+        assert _mlp_activation_mode(m, cuda_dev) == "quantized"
+
+    # SM121 (GB10): auto through M=32, quantized at M >= 64.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (12, 1))
+    for m in (1, 2, 4, 8, 16, 32):
+        assert _mlp_activation_mode(m, cuda_dev) == "auto"
+    for m in (33, 64, 128, 256, 2048):
+        assert _mlp_activation_mode(m, cuda_dev) == "quantized"
+
+    # Non-CUDA fallback uses the SM120 threshold without querying CUDA device capability.
+    cpu_dev = torch.device("cpu")
+    assert _mlp_activation_mode(64, cpu_dev) == "auto"
+    assert _mlp_activation_mode(65, cpu_dev) == "quantized"
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires CUDA and FLARE_RUN_CUDA_TESTS=1",
+)
+@pytest.mark.parametrize("tokens", [1, 8, 64])
+def test_muse_glimmer_mlp_auto_decode_parity_cuda(tokens: int):
+    """Verify PreparedMLP auto mode matches quantized W4A4 and replays cleanly in a CUDA graph."""
+    from b12x.gemm import blockscaled
+    from hyperflare_recipes.components.mlp import PreparedMLP
+    from hyperflare_recipes.components.weights import MLPWeights
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda", 0)
+    hidden, inter = 512, 512
+    gen = torch.Generator(device=device).manual_seed(17 + tokens)
+    x = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
+
+    def _rand_nvfp4(out_f: int, in_f: int):
+        w = torch.randint(0, 256, (out_f, in_f // 2), dtype=torch.uint8, device=device, generator=gen)
+        s = torch.ones((out_f, in_f // 16), dtype=torch.float8_e4m3fn, device=device)
+        gs = torch.tensor([0.5], dtype=torch.float32, device=device)
+        ags = torch.tensor([1.0], dtype=torch.float32, device=device)
+        return blockscaled.pack_weight(w, s, recipe="nvfp4", global_scale=gs, activation_global_scale=ags)
+
+    weights = MLPWeights(_rand_nvfp4(2 * inter, hidden), _rand_nvfp4(hidden, inter))
+    gu_q = torch.empty((tokens, 2 * inter), dtype=torch.bfloat16, device=device)
+    act_q = torch.empty((tokens, inter), dtype=torch.bfloat16, device=device)
+    out_q = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+    gu_a = torch.empty_like(gu_q)
+    act_a = torch.empty_like(act_q)
+    out_a = torch.empty_like(out_q)
+
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint=f"mlp-auto-parity-{tokens}",
+        workload_schema="test",
+        numerical_policy="default",
+        autotune_effort="off",
+        compile_workers=1,
+    ) as session:
+        arena = ScratchArena(device, overlap=False)
+        session.register_scratch(arena)
+        mlp_q = PreparedMLP(
+            x, weights, gu_q, act_q, out_q,
+            session=session, name=f"mlp_q_{tokens}", workspace=arena, activation_mode="quantized",
+        ).functional(session=session)
+        mlp_a = PreparedMLP(
+            x, weights, gu_a, act_a, out_a,
+            session=session, name=f"mlp_a_{tokens}", workspace=arena, activation_mode="auto",
+        ).functional(session=session)
+        session.tune()
+        ref = mlp_q(x).clone()
+        eager = mlp_a(x).clone()
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with session.capture(), torch.cuda.graph(graph):
+                captured = mlp_a(x)
+            session.freeze()
+            captured.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+        finally:
+            graph.reset()
+
+    assert torch.isfinite(captured).all()
+    assert torch.equal(captured, eager)
+    cos = torch.nn.functional.cosine_similarity(captured.float().flatten(), ref.float().flatten(), dim=0).item()
+    assert cos > 0.97, f"expected auto vs quantized MLP cosine > 0.97 at M={tokens}, got {cos:.4f}"
