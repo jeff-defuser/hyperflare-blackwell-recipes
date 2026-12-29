@@ -50,10 +50,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   `w13_layout="w31"` fall back cleanly to unshared resident weights; remaining
   multi-GPU topologies and `--enable-offload` coexistence smoke are tracked in
   `docs/TODO.txt`).
-- **Engram tables:** 188.8 GiB stored once in the core in checkpoint row order
-  (each host holds the full table; local ranks share reader/cache; TP4 assigns
+- **Engram tables:** Stored once in the core in checkpoint row order — 188.8 GiB
+  with the default `--engram-quantization fp8` (`FP8_E4M3_E8M0`, 264 B/row) or
+  103.0 GiB with opt-in `--engram-quantization nvfp4` (`NVFP4_E4M3_GLOBAL`,
+  144 B/row: 128 B packed E2M1 nibbles + 16 B block-16 FP8 E4M3 scales with
+  `global_scale = 1/32` selected by 7-point MSE optimization during preparation).
+  Each host holds the full table; local ranks share reader/cache; TP4 assigns
   2 bigram, 2 trigram, and 2 four-gram heads round-robin per rank; TP3 divides
-  24 heads evenly). Disk delivery defaults on; `--embedding-table-resident-scales`
+  24 heads evenly. Disk delivery defaults on; `--embedding-table-resident-scales`
   defaults on discrete GPUs and off on unified memory (additive to row cache);
   `--embedding-table-storage ram` loads full tables into host RAM. Engram
   n-grams do not cross image boundaries.
@@ -70,6 +74,16 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   `--markov-head-quantization nvfp4|fp8` (row-scaled E4M3 with FP32 scales).
   Re-export fresh weights when first changing head quantization.
 - **Recipe-specific options (`DeepSeek41Parameters`):**
+  - `--engram-quantization {fp8,nvfp4}`: selects the Engram embedding table
+    encoding prepared into the core (default `fp8`, 188.8 GiB). Passing `nvfp4`
+    re-quantizes Engram tables during preparation to `NVFP4_E4M3_GLOBAL`
+    (103.0 GiB, -45.4% / -85.8 GiB) using Helios's existing `NVFP4_E4M3_GLOBAL`
+    table contract; requires an `ignition` build with `EngramInputs.allocate`
+    `packed_fp4`/`scale_bytes` support and rejects the SM103 reference path.
+    Unit, Triton kernel, `CUDAGraph`, and stock `flare_heliopause.EmbeddingTables`
+    round-trip checks are verified on SM121; full-checkpoint `ignition export`
+    and live `flare run` qualification on SM121 and SM120 remains open in
+    [docs/TODO.txt](../TODO.txt).
   - `--packed-prefill`: prepares up to four text-only `TerminalPrefill` shapes
     (`W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded
     decoder-suffix truncation; see
@@ -116,10 +130,33 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     for text serving at TP4 on single-host SM120 PCIe (including direct-view
     aliasing); SM103, SM121, TP2, TP3, TP6, RoCE, vision, and scored prefill
     remain open in [docs/TODO.txt](../TODO.txt).
+  - `--shard-embed-tokens` (target-weight scope): partitions the GPU token
+    embedding table by vocabulary row on SM120 and SM121. The target and
+    drafter reduce lookup results across ranks. Device shards take precedence
+    over automatic host placement of the token table, without changing vision,
+    Markov or Engram placement. Unified exports pad the vocabulary to a common
+    multiple of the TP widths. Changing this layout requires a fresh weight
+    export. SM103 rejects the option.
+  - `--zero-rep-attention` (deployment scope): requires `--row-shard-attention`,
+    stream overlap, and at least one eligible single-host PCIe DMA row-sharded
+    prefill capacity. Eligible DMA prefill layers gather MXFP8 projections and
+    FP32 sinks from decode shards once for both halves. Without this flag,
+    automatic TP3 projection gathering retains the replicated sinks. Unified
+    exports strip the flag from offloaded entries. Both flags default to off;
+    multi-GPU qualification is tracked in [docs/TODO.txt](../TODO.txt).
   - `--enable-offload`: unified fixed-residency + 3-tier MoE offload export on
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+  - `--trellismx-duo-layout local512`: share a weight layout across TrellisMX
+    deployments by projecting Engram locally in chunks of up to 512 rows.
+    Requires a TrellisMX checkpoint and discrete SM120 GPUs on one host. TP1
+    requires offload; TP2 permits resident or offloaded experts. Unified exports
+    require LCM=2. Omit `--row-shard-prefill`, `--row-shard-attention`, and
+    `--speculative-method dfly2`. Choose a prefill chunk size of at most 512
+    tokens or a multiple of 512. Export and native serving qualification on
+    96 GiB SM120 GPUs (TP2 resident with and without DCP=2, and TP1 and TP2
+    offload) is tracked in [docs/TODO.txt](../TODO.txt).
   - `--resident-max-concurrency N`: decouple resident deployment max concurrency
     from offloaded deployment concurrency during unified multi-TP exports by
     preserving parent `--max-concurrency` and explicit speculative budgets on

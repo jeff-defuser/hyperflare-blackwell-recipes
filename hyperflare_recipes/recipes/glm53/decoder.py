@@ -25,6 +25,10 @@ from hyperflare_recipes.components.collectives import (
     stream_event_wait,
 )
 from hyperflare_recipes.components.mhc import MHCScratch, MHCWeights, PreparedMHC, PreparedMHCPost
+from hyperflare_recipes.components.mhc_overlap import (
+    PreparedFusedNonLaggedMhcAllReduce,
+    fused_nonlagged_mhc_allreduce_fits,
+)
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import slice_valid_tokens, strided_slice_valid_tokens
 
@@ -100,7 +104,8 @@ def _collect_plans(*operators):
         elif isinstance(op, PreparedGlmMoe):
             plans.extend(_projection_plans(op.router_projection))
             plans.append(op.routing.plan)
-            plans.append(op.experts.plan)
+            if getattr(op.experts, "plan", None) is not None:
+                plans.append(op.experts.plan)
             if getattr(op.experts, "scale_plan", None) is not None:
                 plans.append(op.experts.scale_plan)
             plans.extend(_collect_plans(op.shared))
@@ -150,6 +155,11 @@ class PreparedGlmLayer:
     """One GLM decoder layer with fused mHC pre/post mixing and TP reductions."""
 
     steering: LayerSteering | None = None
+    attn_fused_mhc = None
+    mlp_fused_mhc = None
+    fused_mhc_runtime = None
+    defer_mlp_reduce = False
+    _mlp_reduce_omitted = False
 
     def __init__(self, module, attention_weights, mlp_weights, residual_weights, source, output,
                  scratch: LayerScratch, state, metadata, *, mode, runtime, coordinator, session, name, workspace,
@@ -159,7 +169,8 @@ class PreparedGlmLayer:
                  rank_index=None, segment_eye=None, kda_segment_pool=None, kda_local_conv=None,
                  row_shard_buffers=None, contiguous_shards=False, mlp_quarters=False, gathered_mlp=None,
                  num_valid_tokens=None, next_row_shard_attention=None,
-                 steering: LayerSteering | None = None):
+                 steering: LayerSteering | None = None, prev_can_defer=False, prev_sparse=False,
+                 next_can_fuse_attn=False):
         if module.block_type not in ("linear_attention", "indexed_attention"):
             raise ValueError("prepared GLM layer requires canonical KDA or sparse MLA attention")
         if mlp_quarters and not contiguous_shards:
@@ -167,6 +178,11 @@ class PreparedGlmLayer:
         self.module, self.scratch, self.output = module, scratch, output
         self.has_carry, self.defer_post = carry is not None, defer_post
         self.pipelined = pipelined
+        self.attn_fused_mhc = None
+        self.mlp_fused_mhc = None
+        self.fused_mhc_runtime = None
+        self.defer_mlp_reduce = False
+        self._mlp_reduce_omitted = False
         self.row_shard_mla = False
         self.row_shard_kda = False
         self.contiguous_shards = bool(contiguous_shards)
@@ -180,8 +196,38 @@ class PreparedGlmLayer:
                    "hc_eps": module.attn_hc.hc_eps, "sinkhorn_iters": module.attn_hc.hc_sinkhorn_iters,
                    "norm_eps": module.input_layernorm.variance_epsilon}
         attention_hc_inputs = (source,) if carry is None else (source, carry.residual, carry.post, carry.comb)
-        self.attention_hc = PreparedMHC(attention_hc_inputs, attention_mhc, scratch.attention_hc,
-            session=session, name=f"{name}.attn_hc", workspace=workspace, **options)
+        serial_tokens = scratch.attention_hc.normalized.shape[0]
+        serial_device = scratch.attention_hc.normalized.device
+        can_fuse_attn_ar = (
+            not pipelined
+            and gathered_input is None
+            and mode == "decode"
+            and carry is not None
+            and prev_can_defer
+            and attention_mhc is not None
+            and fused_nonlagged_mhc_allreduce_fits(
+                runtime,
+                serial_tokens,
+                attention_mhc.norm.numel(),
+                attention_mhc.norm.dtype,
+                device=serial_device,
+                sinkhorn_iters=options["sinkhorn_iters"],
+            )
+        )
+        if can_fuse_attn_ar:
+            self.attn_fused_mhc = PreparedFusedNonLaggedMhcAllReduce(
+                attention_hc_inputs,
+                attention_mhc,
+                runtime=runtime,
+                session=session,
+                has_addend=bool(prev_sparse),
+                release_dependents=True,
+                **options,
+            )
+            self.attention_hc = None
+        else:
+            self.attention_hc = PreparedMHC(attention_hc_inputs, attention_mhc, scratch.attention_hc,
+                session=session, name=f"{name}.attn_hc", workspace=workspace, **options)
         collective = dict(runtime=runtime, session=session, coordinator=coordinator)
 
         if not pipelined:
@@ -196,7 +242,8 @@ class PreparedGlmLayer:
                               rank_index=rank_index, segment_eye=segment_eye,
                               kda_segment_pool=kda_segment_pool, kda_local_conv=kda_local_conv,
                               row_shard_buffers=row_shard_buffers, num_valid_tokens=num_valid_tokens,
-                              next_row_shard_attention=next_row_shard_attention)
+                              next_row_shard_attention=next_row_shard_attention,
+                              next_can_fuse_attn=next_can_fuse_attn)
             return
 
         if gathered_input is None:
@@ -443,7 +490,7 @@ class PreparedGlmLayer:
                      gathered_input, max_cache_pages, context, kda_records,
                      row_shard_attention=False, replicated_attention=None, runtime_weights=False, rank_index=None,
                      segment_eye=None, kda_segment_pool=None, kda_local_conv=None, row_shard_buffers=None,
-                     num_valid_tokens=None, next_row_shard_attention=None):
+                     num_valid_tokens=None, next_row_shard_attention=None, next_can_fuse_attn=False):
         reduce, suffix = (PreparedAllReduce, "reduce") if gathered_input is None else (PreparedReduceScatter, "scatter")
         self.attention_gather = self.mlp_gather = None
         self.sinit_gather = self.halo_gather = self.scan_gather = self.cache_gather = None
@@ -500,11 +547,47 @@ class PreparedGlmLayer:
                 self.attention = PreparedGlmMLA(*attention_args, mode=mode, session=session, name=f"{name}.mla",
                                                 workspace=workspace, max_cache_pages=max_cache_pages,
                                                 context=context, steering=self.steering)
-            self.attention_reduce = reduce(scratch.attention.output, scratch.attention_output,
-                name=f"{name}.attention_{suffix}", **collective)
-        self.mlp_hc = PreparedMHC((scratch.attention_output, scratch.attention_hc.residual,
-                                  scratch.attention_hc.post, scratch.attention_hc.comb),
-            mlp_mhc, scratch.mlp_hc, session=session, name=f"{name}.ffn_hc", workspace=workspace, **options)
+            can_fuse_mlp_ar = (
+                gathered_input is None
+                and mode == "decode"
+                and (self.steering is None or self.steering.is_pre_o_proj)
+                and mlp_mhc is not None
+                and fused_nonlagged_mhc_allreduce_fits(
+                    collective["runtime"],
+                    rows,
+                    mlp_mhc.norm.numel(),
+                    mlp_mhc.norm.dtype,
+                    device=attention_input.device,
+                    sinkhorn_iters=options["sinkhorn_iters"],
+                )
+            )
+            if can_fuse_mlp_ar:
+                self.fused_mhc_runtime = collective["runtime"]
+                self.attention_reduce = None
+                self.mlp_fused_mhc = PreparedFusedNonLaggedMhcAllReduce(
+                    (
+                        scratch.attention.output,
+                        scratch.attention_hc.residual,
+                        scratch.attention_hc.post,
+                        scratch.attention_hc.comb,
+                    ),
+                    mlp_mhc,
+                    runtime=collective["runtime"],
+                    session=session,
+                    has_addend=False,
+                    release_dependents=True,
+                    **options,
+                )
+            else:
+                self.attention_reduce = reduce(
+                    scratch.attention.output, scratch.attention_output,
+                    name=f"{name}.attention_{suffix}", **collective)
+        if self.mlp_fused_mhc is not None:
+            self.mlp_hc = None
+        else:
+            self.mlp_hc = PreparedMHC((scratch.attention_output, scratch.attention_hc.residual,
+                                      scratch.attention_hc.post, scratch.attention_hc.comb),
+                mlp_mhc, scratch.mlp_hc, session=session, name=f"{name}.ffn_hc", workspace=workspace, **options)
         mlp_input = scratch.mlp_hc.normalized
         if gathered_input is not None:
             self.mlp_gather = PreparedGatherShards(mlp_input, gathered_input,
@@ -534,12 +617,24 @@ class PreparedGlmLayer:
             self.mlp = PreparedMLP(mlp_input, mlp_weights, scratch.mlp.gate_up,
                 scratch.mlp.intermediate, scratch.mlp.output, session=session, name=f"{name}.mlp", workspace=workspace,
                 swiglu_limit=module.mlp.swiglu_limit)
-        mlp_reduce_kwargs = {"has_addend": True} if isinstance(self.mlp, PreparedGlmMoe) else {}
-        self.mlp_reduce = reduce(scratch.mlp.output, scratch.mlp_output,
-            name=f"{name}.mlp_{suffix}", **mlp_reduce_kwargs, **collective)
+        skip_mlp_reduce = (
+            defer_post
+            and gathered_input is None
+            and mode == "decode"
+            and self.mlp_fused_mhc is not None
+            and bool(next_can_fuse_attn)
+        )
+        self._mlp_reduce_omitted = bool(skip_mlp_reduce)
+        if skip_mlp_reduce:
+            self.mlp_reduce = None
+        else:
+            mlp_reduce_kwargs = {"has_addend": True} if isinstance(self.mlp, PreparedGlmMoe) else {}
+            self.mlp_reduce = reduce(scratch.mlp.output, scratch.mlp_output,
+                name=f"{name}.mlp_{suffix}", **mlp_reduce_kwargs, **collective)
         if isinstance(self.mlp, PreparedGlmMoe) and hasattr(self.mlp, "set_schedule_combine_output"):
             self.mlp.set_schedule_combine_output(
-                session, combine_output=not getattr(self.mlp_reduce, "fused_addend", False)
+                session,
+                combine_output=not (skip_mlp_reduce or getattr(self.mlp_reduce, "fused_addend", False)),
             )
         self.post = None if defer_post else PreparedMHCPost(scratch.mlp_output, scratch.mlp_hc.residual,
             scratch.mlp_hc.post, scratch.mlp_hc.comb, output, session=session, name=f"{name}.post")
@@ -580,7 +675,10 @@ class PreparedGlmLayer:
         return output
 
     def release_outputs(self, *, session):
-        self.attention_hc.functional()
+        if self.attention_hc is not None:
+            self.attention_hc.functional()
+        if self.attn_fused_mhc is not None:
+            self.attn_fused_mhc.functional(session=session)
         if self.pipelined:
             for attr in ("cr_attention_gather_a", "cr_attention_gather_b", "cr_attention_reduce_a",
                          "cr_attention_reduce_b", "cr_cache_gather_a", "cr_cache_gather_b",
@@ -606,7 +704,10 @@ class PreparedGlmLayer:
                 if op is not None:
                     op.functional(session=session)
         self.attention.functional(session=session)
-        self.mlp_hc.functional()
+        if self.mlp_hc is not None:
+            self.mlp_hc.functional()
+        if self.mlp_fused_mhc is not None:
+            self.mlp_fused_mhc.functional(session=session)
         self.mlp.functional(session=session)
         if self.post is not None:
             self.post.functional()
@@ -636,15 +737,29 @@ class PreparedGlmLayer:
 
     def __call__(self, source, metadata, carry=None, *, records=None, pos_sh=None, attn_weights=None,
                  weight_gather=None, layer_index=None, next_layer_index=None, channel_token=None,
-                 num_valid_tokens=None, token_scale=None):
-        if self.has_carry:
+                 num_valid_tokens=None, token_scale=None, return_residual=False):
+        if channel_token is not None and self.defer_mlp_reduce:
+            raise ValueError("deferred fused non-lagged mHC AllReduce does not support channel_token")
+        use_async_roce = weight_gather is not None and weight_gather.async_roce
+        if self.attn_fused_mhc is not None:
+            if not isinstance(source, tuple) or len(source) != 2:
+                raise ValueError(
+                    "GLM layer with fused non-lagged mHC AllReduce requires a (partial, addend) tuple source"
+                )
             if carry is None:
                 raise ValueError("GLM post/pre layer requires runtime residual and mixing carry")
-            inputs = (source, *carry)
+            x_part, x_addend = source
+            attention_residual, attention_post, attention_comb, attention_input = self.attn_fused_mhc(
+                x_part, *carry, input_addend=x_addend
+            )
         else:
-            inputs = (source,)
-        use_async_roce = weight_gather is not None and weight_gather.async_roce
-        attention_residual, attention_post, attention_comb, attention_input = self.attention_hc(*inputs)
+            if self.has_carry:
+                if carry is None:
+                    raise ValueError("GLM post/pre layer requires runtime residual and mixing carry")
+                inputs = (source, *carry)
+            else:
+                inputs = (source,)
+            attention_residual, attention_post, attention_comb, attention_input = self.attention_hc(*inputs)
         if self.row_shard_kda:
             sinit_sh = self.attention.pack_initial_state(metadata)
             s_init_full = self._sync_gather(self.sinit_gather, sinit_sh, channel_token)
@@ -703,10 +818,18 @@ class PreparedGlmLayer:
                 attended = self.attention(attention_input, metadata, token_scale=token_scale)
             else:
                 attended = self.attention(attention_input, metadata, records=records, token_scale=token_scale)
-            attention = self._sync_reduce(self.attention_reduce, attended, channel_token)
-        attention = self._apply_attention_steering(attention, token_scale)
-        mlp_residual, mlp_post, mlp_comb, mlp_input = self.mlp_hc(
-            attention, attention_residual, attention_post, attention_comb)
+            if self.mlp_fused_mhc is not None:
+                if self.steering is not None and not self.steering.is_pre_o_proj:
+                    raise RuntimeError("fused non-lagged mHC AllReduce does not support post_o_proj steering")
+                mlp_residual, mlp_post, mlp_comb, mlp_input = self.mlp_fused_mhc(
+                    attended, attention_residual, attention_post, attention_comb
+                )
+            else:
+                attention = self._sync_reduce(self.attention_reduce, attended, channel_token)
+        if self.mlp_fused_mhc is None:
+            attention = self._apply_attention_steering(attention, token_scale)
+            mlp_residual, mlp_post, mlp_comb, mlp_input = self.mlp_hc(
+                attention, attention_residual, attention_post, attention_comb)
         if self.mlp_gather is not None:
             mlp_input = self._sync_gather(self.mlp_gather, mlp_input, channel_token)
         pending_next_w = (
@@ -715,28 +838,58 @@ class PreparedGlmLayer:
         )
         if pending_next_w is not None and channel_token is not None:
             order_barrier(mlp_input, [channel_token])
+        defer_reduce = self.defer_mlp_reduce and self.post is None
+        if (
+            not defer_reduce
+            and (self._mlp_reduce_omitted or self.fused_mhc_runtime is not None)
+            and self.mlp_reduce is None
+        ):
+            raise RuntimeError(
+                "serial decode layer omitted mlp_reduce declaration without active deferral; "
+                "call link_fused_nonlagged_mhc_layers before execution"
+            )
         if isinstance(self.mlp, PreparedGlmMoe) and getattr(self.mlp_reduce, "fused_addend", False):
             routed, shared = self.mlp(
                 mlp_input,
                 num_valid_tokens=num_valid_tokens,
                 combine_output=False,
             )
-            mlp = self._sync_reduce(self.mlp_reduce, routed, channel_token, addend=shared)
+        is_moe = isinstance(self.mlp, PreparedGlmMoe)
+        valid_tokens = num_valid_tokens if self.mlp_gather is None else None
+        fuse_moe_addend = is_moe and getattr(self.mlp_reduce, "fused_addend", False)
+        if is_moe and (defer_reduce or fuse_moe_addend):
+            routed, shared = self.mlp(
+                mlp_input, num_valid_tokens=valid_tokens, combine_output=False
+            )
+            mlp = (
+                (routed, shared)
+                if defer_reduce
+                else self._sync_reduce(self.mlp_reduce, routed, channel_token, addend=shared)
+            )
+        elif defer_reduce:
+            mlp = (self.mlp(mlp_input), None)
         else:
-            mlp_out = (self.mlp(mlp_input, num_valid_tokens=num_valid_tokens)
-                       if isinstance(self.mlp, PreparedGlmMoe) else self.mlp(mlp_input))
+            mlp_out = (
+                self.mlp(mlp_input, num_valid_tokens=num_valid_tokens)
+                if is_moe
+                else self.mlp(mlp_input)
+            )
             mlp = self._sync_reduce(self.mlp_reduce, mlp_out, channel_token)
         out = mlp if self.post is None else self.post(mlp, mlp_residual, mlp_post, mlp_comb)
         carry_out = (mlp_residual, mlp_post, mlp_comb) if self.post is None else None
         if pending_next_w is not None:
-            return out, carry_out, pending_next_w
-        return out, carry_out
+            result = (out, carry_out, pending_next_w)
+        else:
+            result = (out, carry_out)
+        if return_residual:
+            return (*result, attention_residual)
+        return result
 
     def forward_pipelined(self, incoming, metadata, *, meta_a=None, meta_b=None,
                           pos_a=None, pos_b=None, pending_mlp_b=None, records=None,
                           attn_weights=None, weight_gather=None, next_layer_index=None,
                           pending_cur_o=None, channel_token=None, scale_a=None, scale_b=None, full_scale=None,
-                          mlp_valid_tokens=None):
+                          mlp_valid_tokens=None, on_residual=None):
         """Execute one layer over row-sharded microbatches with a single ordered DMA channel."""
         if channel_token is None:
             channel_token = torch.empty(1, dtype=torch.int32, device=incoming[0].device)
@@ -747,13 +900,13 @@ class PreparedGlmLayer:
                 incoming, metadata, pending_mlp_b=pending_mlp_b,
                 attn_weights=attn_weights, weight_gather=weight_gather, next_layer_index=next_layer_index,
                 pending_cur_o=pending_cur_o, channel_token=channel_token,
-                scale_a=scale_a, scale_b=scale_b, mlp_valid_tokens=mlp_valid_tokens)
+                scale_a=scale_a, scale_b=scale_b, mlp_valid_tokens=mlp_valid_tokens, on_residual=on_residual)
         if self.row_shard_mla:
             return self._forward_pipelined_row_shard_mla(
                 incoming, metadata, pos_a=pos_a, pos_b=pos_b, pending_mlp_b=pending_mlp_b,
                 attn_weights=attn_weights, weight_gather=weight_gather, next_layer_index=next_layer_index,
                 pending_cur_o=pending_cur_o, channel_token=channel_token,
-                scale_a=scale_a, scale_b=scale_b, mlp_valid_tokens=mlp_valid_tokens)
+                scale_a=scale_a, scale_b=scale_b, mlp_valid_tokens=mlp_valid_tokens, on_residual=on_residual)
         if self.has_carry:
             mlp_a, prev_res_a, prev_post_a, prev_comb_a, prev_res_b, prev_post_b, prev_comb_b = incoming
             res_a, post_a, comb_a, norm_a_sh = self.attention_hc(mlp_a, prev_res_a, prev_post_a, prev_comb_a)
@@ -766,6 +919,8 @@ class PreparedGlmLayer:
             res_a, post_a, comb_a, norm_a_sh = self.attention_hc(src_a)
             p_ag_a = self.cr_attention_gather_a.start(norm_a_sh, channel_token, dependencies=(norm_a_sh,))
             res_b, post_b, comb_b, norm_b_sh = self.attention_hc(src_b)
+        if on_residual is not None:
+            on_residual((res_a, res_b))
         norm_a = self.cr_attention_gather_a.finish(p_ag_a, norm_b_sh)
 
         if self.module.block_type == "linear_attention":
@@ -823,7 +978,7 @@ class PreparedGlmLayer:
     def _forward_pipelined_row_shard_kda(self, incoming, metadata, *, pending_mlp_b,
                                          attn_weights=None, weight_gather=None, next_layer_index=None,
                                          pending_cur_o=None, channel_token=None,
-                                         scale_a=None, scale_b=None, mlp_valid_tokens=None):
+                                         scale_a=None, scale_b=None, mlp_valid_tokens=None, on_residual=None):
         zero_copy = self.attention.zero_copy_segment
         half = self.shard_tokens
         device = incoming[0].device
@@ -860,6 +1015,8 @@ class PreparedGlmLayer:
                 p_sinit = self.cr_sinit_gather.start(sinit_sh, channel_token, dependencies=(raw_g_a,))
                 r2, p2, k2, n2 = self.attention_hc(src_2)
                 r3, p3, k3, n3 = self.attention_hc(src_3)
+            if on_residual is not None:
+                on_residual((r0, r1, r2, r3))
             norm_b_sh = torch.cat((n2, n3), dim=0)
             q_carries = ((r0, p0, k0), (r1, p1, k1), (r2, p2, k2), (r3, p3, k3))
         else:
@@ -885,6 +1042,8 @@ class PreparedGlmLayer:
                 sinit_sh = self.attention.pack_initial_state(metadata)
                 p_sinit = self.cr_sinit_gather.start(sinit_sh, channel_token, dependencies=(raw_g_a,))
                 res_b, post_b, comb_b, norm_b_sh = self.attention_hc(src_b)
+            if on_residual is not None:
+                on_residual((res_a, res_b))
 
         # Shared 4-phase KDA segment core (Phases 1a, 1b, 2a overlapped on aux).
         p_w1a = (
@@ -984,7 +1143,7 @@ class PreparedGlmLayer:
     def _forward_pipelined_row_shard_mla(self, incoming, metadata, *, pos_a, pos_b, pending_mlp_b,
                                          attn_weights=None, weight_gather=None, next_layer_index=None,
                                          pending_cur_o=None, channel_token=None,
-                                         scale_a=None, scale_b=None, mlp_valid_tokens=None):
+                                         scale_a=None, scale_b=None, mlp_valid_tokens=None, on_residual=None):
         if self.mlp_quarters:
             if self.has_carry:
                 mlp_0, mlp_1, mlp_2, c0, c1, c2, c3 = incoming
@@ -1006,6 +1165,8 @@ class PreparedGlmLayer:
                 p_cache_a = self.cr_cache_gather_a.start(cache_a_sh, channel_token, dependencies=(cache_a_sh,))
                 r2, p2, k2, n2 = self.attention_hc(src_2)
                 r3, p3, k3, n3 = self.attention_hc(src_3)
+            if on_residual is not None:
+                on_residual((r0, r1, r2, r3))
             norm_b_sh = torch.cat((n2, n3), dim=0)
             q_carries = ((r0, p0, k0), (r1, p1, k1), (r2, p2, k2), (r3, p3, k3))
             qres_b, idxq_b, win_b, cache_b_sh = self.attention.project_shard(norm_b_sh)
@@ -1030,6 +1191,8 @@ class PreparedGlmLayer:
                 absorbed_a = self.attention.prepare_query_shard(qres_a, weights=attn_weights)
                 p_cache_a = self.cr_cache_gather_a.start(cache_a_sh, channel_token, dependencies=(absorbed_a,))
                 res_b, post_b, comb_b, norm_b_sh = self.attention_hc(src_b)
+            if on_residual is not None:
+                on_residual((res_a, res_b))
             qres_b, idxq_b, win_b, cache_b_sh = self.attention.project_shard(norm_b_sh)
             cache_a_full = self.cr_cache_gather_a.finish(p_cache_a, cache_b_sh)
             cache_b_full = self._sync_gather(self.cache_gather_b, cache_b_sh, channel_token, dependencies=(cache_a_full,))
