@@ -231,6 +231,7 @@ jobs:
             tests/components/test_gated_norm_ptx.py \
             tests/components/test_image_sliding_attention.py \
             tests/components/test_tether.py \
+            tests/components/test_wrap_triton_optional_aliasing.py \
             tests/components/test_wide_paged_decode.py \
             tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \
             tests/components/test_loop_gate_ptx.py \
@@ -247,6 +248,7 @@ jobs:
             tests/recipes/test_speculative_preparation_serialization.py \
             tests/recipes/test_qwen38_native_mxfp8_lmhead.py \
             tests/components/test_candidate_rows.py \
+            tests/components/test_bf16_nvfp4_batch_staging.py \
             tests/recipes/test_qwen38_public_qsa_api.py
       - name: Run CPU prefill-routing regressions
         env:
@@ -336,6 +338,7 @@ jobs:
             tests/recipes/test_deepseek41_engram_partition.py \
             tests/recipes/test_deepseek41_p2p_stream_wait.py \
             tests/recipes/test_deepseek41_dcp3.py \
+            tests/recipes/test_deepseek41_exl3.py \
             tests/recipes/test_deepseek41_prefill_inplace_steering.py \
             tests/recipes/test_deepseek41_shared_expert_inplace_steering.py \
             tests/recipes/test_deepseek41_steering_scale_views.py \
@@ -355,6 +358,7 @@ jobs:
             tests/recipes/test_qwen38_exact_checkpoints.py \
             tests/recipes/test_qwen38_state.py \
             tests/recipes/test_ovis_ocr3.py \
+            tests/recipes/test_step5.py \
             tests/recipes/test_step5_shared_expert_schedule.py \
             tests/recipes/test_nemotron_parse.py \
             tests/recipes/test_deepseek4_replicated_markov.py \
