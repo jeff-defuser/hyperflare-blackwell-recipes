@@ -119,11 +119,18 @@ _MLP_AUTO_MAX_TOKENS_SM120 = 64
 _MLP_AUTO_MAX_TOKENS_SM121 = 32
 
 
+def mlp_activation_ladder(device: torch.device) -> str:
+    """Return the architecture MLP activation threshold ladder for ``device``."""
+    if device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1):
+        return "sm121"
+    return "sm120"
+
+
 def _mlp_activation_mode(tokens: int, device: torch.device) -> str:
     """Select A16-admitting auto mode on low-token decode and quantized W4A4 on larger batches."""
     max_auto = (
         _MLP_AUTO_MAX_TOKENS_SM121
-        if device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1)
+        if mlp_activation_ladder(device) == "sm121"
         else _MLP_AUTO_MAX_TOKENS_SM120
     )
     return "auto" if int(tokens) <= max_auto else "quantized"

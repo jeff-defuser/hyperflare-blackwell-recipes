@@ -308,6 +308,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 ring_open=config.roce_chain,
             )
         prefill_collective = vocabulary_collective = embedding_collective = collective
+        from .decoder import mlp_activation_ladder
+
         identity = hashlib.sha256(
             json.dumps(
                 dict(
@@ -319,6 +321,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     vision=weights.config.vision if config.vision else None,
                     kv_dtype=kv_dtype_name,
                     world_size=world_size,
+                    mlp_activation_ladder=mlp_activation_ladder(device),
                     contract="muse-glimmer.multimodal.v1" if config.vision else "muse-glimmer.text.v1",
                     **({"kv_cache_quant_algo": weights.config.kv_cache_quant_algo} if weights.config.kv_cache_quant_algo is not None else {}),
                     **({"online_mxfp8": True} if config.online_mxfp8 else {}),
