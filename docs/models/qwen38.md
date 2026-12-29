@@ -90,8 +90,18 @@ presence_penalty=0.0)`; `qwen35_dense` declares the Qwen3.5 model-card defaults
     `--steering-sidecar`).
   - `--steering-sidecar PATH`: loads a safetensors file for attention-output
     steering. Set `core_parameters.steering_scale` per request in `[0, 1]`.
-    Zero leaves the output unchanged. GPU export and native serving with
-    schema v2 remain unqualified (see [docs/TODO.txt](../TODO.txt)).
+    Zero leaves the output unchanged. On standalone decode and speculative
+    verification PDL hyperconnection paths, `CombineNormMlpPdl` (when prepared
+    with `steer_rank in (1, 2, 3)`) fuses rank-1..3 orthogonal or oblique
+    steering into the residual-combine and grouped-RMSNorm kernel without an
+    extra steering kernel launch.
+    Isolated `qwen4-35b-a3b` `--language-model-only` SM120 TP1 export and live
+    `flare run` serving with a 15-layer rank-2 oblique schema-v2 sidecar are
+    verified across `steering_scale` `0.0`, `0.5`, `1.0`, mixed concurrent
+    batches, and `0.0 -> 1.0 -> 0.0` prefix-cache isolation; full multimodal
+    export, `qwen3.8-flash`, TP2/TP4, SM121/SM103, rank-3 vector-strength, and
+    `--reuse-weights` sidecar-replacement checks remain open in
+    [docs/TODO.txt](../TODO.txt).
 - **YaRN context scaling (`qwen3.8-flash`):** Copy or link the snapshot into a
   local directory and add `"rope_type": "yarn"`, `"factor"` (up to `4.0` for
   `1,048,576` tokens, 64-aligned), and `"original_max_position_embeddings":
@@ -208,6 +218,15 @@ up to two active requests. Existing MTP and DFlash2 exports keep their defaults.
     attention/vocabulary head, FP32 norms. `--online-mxfp8` converts eligible
     BF16 target/DFlash2 projections; `--draft-head-quantization nvfp4|mxfp8`
     builds a separate proposal head while retaining the BF16 target head.
+- **Target KV storage:** FP8 by default. `--kv-cache-dtype nvfp4` stores each
+  block of 16 channels in eight data bytes and one scale byte. A 128-token
+  page and its saved partial page each use 2,359,296 bytes instead of
+  4,194,304. Recurrent state and DFlash2 draft rings retain their precision.
+  Planning and preparation restrict NVFP4 to SM120: qualification of the
+  256-channel writer, BF16 query path and separate output gate is specific
+  to each GPU architecture. Preparation checks both b12x readers before
+  loading weights. Neither checkpoint is GPU-qualified with NVFP4 target KV;
+  see [docs/TODO.txt](../TODO.txt).
 - **Speculation (`incoai/Qwen3.8-27B-DFlash2`):** BF16 draft tapping target
   layers 5/19/33/47/61 before final norm, sharing target embedding/head;
   defaults to 7 drafts (max 15 via `--mtp-draft-tokens`), 128 physical target

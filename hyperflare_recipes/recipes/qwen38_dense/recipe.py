@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import json
 from pathlib import Path
 from types import MappingProxyType
@@ -23,17 +23,78 @@ from ignition.parameters import (
     SpeculationParameters,
     VisionParameters,
     explicit_flags_from_args,
+    param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
+    KvCacheDtypeParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
     PackedPrefillParameters,
+    mxfp8_linear_bytes,
     mxfp8_packed_bytes,
 )
 
+_CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES = any(
+    item.name == "online_quantized_device_bytes" for item in fields(Checkpoint)
+)
+
+
+def _online_mxfp8_kwargs(quantized_device_bytes: int) -> dict[str, Any]:
+    if not _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES:
+        return {}
+    return {"online_quantized_device_bytes": MappingProxyType({"all": quantized_device_bytes})}
+
+
+def _online_mxfp8_device_bytes(config, base_device_bytes: int) -> int | None:
+    """Resident language-model device bytes after online MXFP8 conversion of plain BF16 linears."""
+    if config.quantization:
+        return None
+    hidden = config.hidden
+    intermediate = config.text["intermediate_size"]
+    attn_heads = config.text["num_attention_heads"]
+    kv_heads = config.text["num_key_value_heads"]
+    head_dim = config.text["head_dim"]
+    k_heads = config.gdn_key_heads
+    v_heads = config.gdn_value_heads
+
+    full_shapes = (
+        ((2 * attn_heads + 2 * kv_heads) * head_dim, hidden),
+        (hidden, attn_heads * head_dim),
+        (intermediate, hidden),
+        (intermediate, hidden),
+        (hidden, intermediate),
+    )
+    linear_shapes = (
+        ((2 * k_heads + 2 * v_heads) * 128, hidden),
+        (2 * v_heads, hidden),
+        (hidden, v_heads * 128),
+        (intermediate, hidden),
+        (intermediate, hidden),
+        (hidden, intermediate),
+    )
+    if any(rows <= 0 or cols <= 0 or cols % 32 != 0 for rows, cols in (*full_shapes, *linear_shapes)):
+        return None
+    full_layers = sum(1 for kind in config.layers if kind == "full_attention")
+    linear_layers = sum(1 for kind in config.layers if kind == "linear_attention")
+    bf16_linear = (
+        full_layers * sum(rows * cols * 2 for rows, cols in full_shapes)
+        + linear_layers * sum(rows * cols * 2 for rows, cols in linear_shapes)
+    )
+    mxfp8_linear = (
+        full_layers * sum(mxfp8_linear_bytes(rows, cols) for rows, cols in full_shapes)
+        + linear_layers * sum(mxfp8_linear_bytes(rows, cols) for rows, cols in linear_shapes)
+    )
+    saving = bf16_linear - mxfp8_linear
+    if saving <= 0 or bf16_linear > base_device_bytes:
+        return None
+    return base_device_bytes - saving
+
+
+# Sixteen full-attention layers, each with four 256-channel K/V heads.
+FP8_PAGE_BYTES = 16 * 2 * 128 * 4 * 256
 # Image feature slot: 16,384 BF16 vectors at each language-model hidden width.
 VISION_SLOT_BYTES = 16_384 * 5_120 * 2  # 167,772,160 (27B)
 VISION_SLOT_BYTES_2B = 16_384 * 2_048 * 2  # 67,108,864 (2B)
@@ -85,6 +146,23 @@ def _vision_supported(context: ParameterContext | None) -> bool:
     if context is None or context.checkpoint is None or not context.checkpoint.ranks:
         return True
     return any(cost.vision_bytes > 0 for cost in context.checkpoint.ranks.values())
+
+
+def _nvfp4_kv_supported(context: ParameterContext | None) -> bool:
+    """Return whether the recipe and selected checkpoint match the 27B FP8 page budget for NVFP4 KV."""
+    if context is None:
+        return True
+    if context.recipe is not None and getattr(context.recipe.parameters, "kv_cache_dtype", None) is None:
+        return False
+    ranks = None
+    if context.checkpoint is not None and context.checkpoint.ranks:
+        ranks = context.checkpoint.ranks
+    elif context.recipe is not None and context.recipe.ranks:
+        ranks = context.recipe.ranks
+    if not ranks:
+        return True
+    rank1 = ranks.get(1)
+    return rank1 is not None and rank1.page_bytes == FP8_PAGE_BYTES
 
 
 def _dflash2_compatible(config) -> bool:
@@ -183,6 +261,14 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
     if effective_context < PAGE_TOKENS:
         raise UsageError(f"Qwen dense max_position_embeddings must be at least {PAGE_TOKENS}")
     context = None if effective_context == RECIPE.context else effective_context
+    online_quant_kwargs: dict[str, Any] = {}
+    if _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES:
+        quantized_base = _online_mxfp8_device_bytes(config, base_bytes)
+        online_quant_kwargs["online_quantized_device_bytes"] = (
+            MappingProxyType({"all": quantized_base + draft_bytes})
+            if quantized_base is not None
+            else {}
+        )
     updated = replace(
         replacement,
         device_bytes=device_bytes,
@@ -191,6 +277,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
         ranks=ranks,
         plain_ranks=plain_ranks,
         context=context,
+        **online_quant_kwargs,
     )
     return None if updated == replacement else updated
 
@@ -199,6 +286,24 @@ VISION_SLOT_BYTES_08B = 16_384 * 1_024 * 2  # 33,554,432
 # BF16 vision tower weights under `model.visual.*` in Qwen/Qwen3.5-0.8B.
 VISION_TOWER_BYTES_08B = 201_185_792
 VISION_BYTES_08B = VISION_TOWER_BYTES_08B + VISION_INPUT_BYTES
+
+
+@dataclass(frozen=True)
+class _DenseKvCacheDtypeParameters(KvCacheDtypeParameters):
+    """The dense 256-channel writer and both readers target SM120 only."""
+
+    dtype: str = param(
+        "fp8", flag="--kv-cache-dtype", metavar="DTYPE", choices_attr="supported_dtypes",
+        enabled_fn=lambda group, _: len(group.supported_dtypes) > 1,
+        scope=ParameterScope.DEPLOYMENT, default_label="fp8",
+        manifest_key="kv_cache_dtype", dict_key="kv_cache_dtype",
+        help="target KV storage; nvfp4 requires SM120 and reduces page bytes by 43.75%",
+        status_label=lambda value: f"KV cache {value.upper()}" if value != "fp8" else None,
+    )
+
+    def manifest_parameters(self, context: ParameterContext):
+        # FP8 is implicit in the dense recipe's preparation manifest.
+        return [] if self.dtype == "fp8" else super().manifest_parameters(context)
 
 
 @dataclass(frozen=True)
@@ -211,6 +316,9 @@ class Qwen38DenseParameters(RecipeParameters):
         draft_head_choices=("mxfp8", "nvfp4"),
     )
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
+    kv_cache_dtype: KvCacheDtypeParameters | None = _DenseKvCacheDtypeParameters(
+        nvfp4_global_page_bytes=((1, FP8_PAGE_BYTES),),
+    )
 
     def _for_context(self, context: ParameterContext | None) -> Qwen38DenseParameters:
         current = self
@@ -221,12 +329,20 @@ class Qwen38DenseParameters(RecipeParameters):
                 current,
                 vision=replace(current.vision, language_model_only=True, image_concurrency=None),
             )
+        if current.kv_cache_dtype is not None and not _nvfp4_kv_supported(context):
+            current = replace(current, kv_cache_dtype=None)
         return current
 
     def resolve(self, args: Any, configuration: Any, alias: str,
                 context: ParameterContext) -> Qwen38DenseParameters:
         resolved = super().resolve(args, configuration, alias, context)
         explicit = explicit_flags_from_args(args)
+        if resolved.kv_cache_dtype is not None and not _nvfp4_kv_supported(context):
+            if resolved.kv_cache_dtype.dtype == "nvfp4":
+                raise UsageError(
+                    f"{alias}: --kv-cache-dtype nvfp4 requires a Qwen3.8-27B compatible checkpoint"
+                )
+            resolved = replace(resolved, kv_cache_dtype=None)
         if resolved.speculation is not None and not _speculation_supported(context):
             ctx = replace(context, root=self, defaults=self, explicit_flags=explicit)
             given = self.explicit_speculation_flags(args, ctx)
@@ -254,6 +370,13 @@ class Qwen38DenseParameters(RecipeParameters):
         return resolved
 
     def validate(self, context: ParameterContext) -> None:
+        if self.kv_cache_dtype is not None and self.kv_cache_dtype.dtype == "nvfp4":
+            if not _nvfp4_kv_supported(context):
+                raise UsageError(
+                    f"{context.alias}: --kv-cache-dtype nvfp4 requires a Qwen3.8-27B compatible checkpoint"
+                )
+            if context.gpus and any(gpu.capability != (12, 0) for gpu in context.gpus):
+                raise UsageError("Qwen dense --kv-cache-dtype nvfp4 requires SM120")
         if self.speculation is not None and not _speculation_supported(context):
             raise UsageError(
                 f"{context.alias}: DFlash2 speculation requires a Qwen3.8-27B compatible checkpoint;"
@@ -507,12 +630,12 @@ RECIPE = Recipe(
     # Reserve continuation memory for the supported sixteen-token verification capacity.
     # A plan with image slots stores the three-axis rotary offset in a row 256 bytes larger.
     ranks=MappingProxyType({1: RankCosts(
-        193_865_984, 4_194_304, _GRAPH_BYTES,
+        193_865_984, FP8_PAGE_BYTES, _GRAPH_BYTES,
         vision_bytes=VISION_BYTES, vision_slot_bytes=VISION_SLOT_BYTES,
         image_state_row_bytes=193_866_240,
     )}),
     plain_ranks=MappingProxyType({1: RankCosts(
-        158_148_864, 4_194_304, _GRAPH_BYTES,
+        158_148_864, FP8_PAGE_BYTES, _GRAPH_BYTES,
         vision_bytes=VISION_BYTES, vision_slot_bytes=VISION_SLOT_BYTES,
         image_state_row_bytes=158_149_120,
     )}),
@@ -545,6 +668,7 @@ QWEN35_DENSE_RECIPE = Recipe(
             architecture="Qwen3_5ForConditionalGeneration",
             stored_bytes=9_319_737_856, device_bytes=8_411_510_272,
             draft_bytes=0, expansion_bytes=0,
+            **_online_mxfp8_kwargs(5_065_610_752),
             ranks=_4B_RANKS, plain_ranks=_4B_RANKS,
             served_model_name="Qwen3.5-4B",
         ),
@@ -554,6 +678,7 @@ QWEN35_DENSE_RECIPE = Recipe(
             architecture="Qwen3_5ForConditionalGeneration",
             stored_bytes=19_306_216_416, device_bytes=17_907_614_208,
             draft_bytes=0, expansion_bytes=0,
+            **_online_mxfp8_kwargs(11_421_712_896),
             ranks=_9B_RANKS, plain_ranks=_9B_RANKS,
             served_model_name="Qwen3.5-9B",
         ),
@@ -563,6 +688,7 @@ QWEN35_DENSE_RECIPE = Recipe(
             architecture="Qwen3_5ForConditionalGeneration",
             stored_bytes=4_548_144_832, device_bytes=3_763_655_360,
             draft_bytes=0, expansion_bytes=0,
+            **_online_mxfp8_kwargs(2_476_843_712),
             ranks=_2B_RANKS, plain_ranks=_2B_RANKS,
             served_model_name="Qwen3.5-2B",
         ),
@@ -578,6 +704,7 @@ QWEN35_DENSE_RECIPE = Recipe(
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
         draft_quantization=DraftQuantizationParameters(),
+        kv_cache_dtype=None,
     ),
     verification_rows=0,
     benchmark_world_sizes=(1,),
@@ -615,6 +742,7 @@ QWEN35_08B_RECIPE = Recipe(
             revision="2fc06364715b967f1860aea9cf38778875588b17",
             architecture="Qwen3_5ForConditionalGeneration",
             stored_bytes=1_746_942_600, device_bytes=1_504_791_232,
+            **_online_mxfp8_kwargs(1_038_332_608),
         ),
     ),
     context=262144,
@@ -627,6 +755,7 @@ QWEN35_08B_RECIPE = Recipe(
         vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
+        kv_cache_dtype=None,
     ),
     verification_rows=0,
     speculation_study=False,

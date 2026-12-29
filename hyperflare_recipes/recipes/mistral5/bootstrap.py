@@ -93,8 +93,10 @@ from ignition.components.sampling import (
 from ignition.components.state import gather_rows, save_hidden
 from ignition.components.state_transfer import PreparedStateTransfer, StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
+from ignition.preparation import core_snapshot
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
 from ignition.preparation.capture import capture_forwards
+from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.compile_pool import worker_device_bytes_override
@@ -117,6 +119,7 @@ from .decoder import (
     Mistral5Metadata,
     PreparedMistral5Decoder,
     decoder_gdp_gated_scratch_flags,
+    decoder_indexer_q_scratch_flags,
     decoder_needs_tiered_prefill_acc,
     decoder_weights_have_mxfp8_inputs,
     decoder_weights_have_tiered_moe,
@@ -161,7 +164,12 @@ from .vision import (
     build_pixtral_rotary_cache,
 )
 from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
-from .weights import Mistral5Weights, inspect_mistral5_checkpoint, validate_checkpoint_inventory
+from .weights import (
+    Mistral5Weights,
+    annotate_mistral5_weights,
+    inspect_mistral5_checkpoint,
+    validate_checkpoint_inventory,
+)
 
 if TYPE_CHECKING:
     from hyperflare_recipes.components.vocabulary_sampling import PreparedVocabularySoftmax
@@ -518,6 +526,14 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.gdp_quantization.gdp_quantization
 
     @property
+    def dense_quantization(self) -> str | None:
+        return self.parameters.dense_quantization.dense_quantization
+
+    @property
+    def expert_scale_compression(self) -> str | None:
+        return self.parameters.expert_scale_compression.encoding
+
+    @property
     def steering_sidecar(self) -> str | None:
         return self.parameters.steering_sidecar
 
@@ -534,17 +550,8 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.localspark.mtp_local_window
 
     @property
-    def speculative_widths(self) -> tuple[int, ...]:
-        base = super().speculative_widths
-        if (
-            self.parameters.speculation is not None
-            and self.parameters.speculation.adaptive
-            and self.parameters.speculation.draft_tokens == 3
-            and self.tiered_moe_offload.enabled
-            and 3 not in base
-        ):
-            return tuple(sorted((*base, 3)))
-        return base
+    def lm_head_quantization(self) -> str | None:
+        return self.parameters.lm_head_quantization.lm_head_quantization
 
     @property
     def mtp(self) -> bool:
@@ -657,6 +664,24 @@ class PreparationConfig(BasePreparationConfig):
         if self.gdp_quantization not in (None, "mxfp8"):
             raise ValueError(
                 f"gdp_quantization must be None or 'mxfp8', got {self.gdp_quantization!r}"
+            )
+        if self.dense_quantization not in (None, "mxfp8"):
+            raise ValueError(
+                f"dense_quantization must be None or 'mxfp8', got {self.dense_quantization!r}"
+            )
+        if self.lm_head_quantization not in (None, "bf12"):
+            raise ValueError(
+                f"lm_head_quantization must be None or 'bf12', got {self.lm_head_quantization!r}"
+            )
+        if self.expert_scale_compression not in (None, "csf"):
+            raise ValueError(
+                f"expert_scale_compression must be None or 'csf', got {self.expert_scale_compression!r}"
+            )
+        if self.expert_scale_compression is not None and (
+            self.tiered_moe_offload.enabled or self.tiered_moe_offload.extents_dir is not None
+        ):
+            raise ValueError(
+                "expert_scale_compression='csf' is incompatible with tiered MoE offload"
             )
         if self.mtp_only and (not self.mtp or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled MTP speculation with positive draft depth")
@@ -789,7 +814,7 @@ class _ResumeWeights:
     """Adapter exposing ``shard`` and ``head`` to shared ``PreparedResume``."""
 
     shard: TensorParallelShard
-    head: torch.Tensor
+    head: torch.Tensor | object
 
 
 class _Mistral5Maintenance:
@@ -1788,6 +1813,14 @@ class _SpeculativeContext:
             session=session,
             device=device,
         )
+        verify_idx_mx, verify_idx_bf16 = decoder_indexer_q_scratch_flags(
+            weights,
+            min_verify_tokens,
+            max_verify_tokens,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
         has_tiered_moe = decoder_weights_have_tiered_moe(weights)
         self.shared_verify_scratch = DecoderScratch.allocate(
             max_verify_tokens,
@@ -1803,6 +1836,8 @@ class _SpeculativeContext:
             allocate_intermediate=not verify_all_fused,
             include_mxfp8_gdp_gated=verify_gdp_mx,
             include_bf16_gdp_gated=verify_gdp_bf16,
+            include_mxfp8_indexer_q=verify_idx_mx,
+            include_bf16_indexer_q=verify_idx_bf16,
             allocate_mxfp8=decoder_weights_have_mxfp8_inputs(weights),
             allocate_tiered_scratch=has_tiered_moe,
             allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(
@@ -2769,11 +2804,17 @@ def _preparation_identities(
     forward_namespace: dict[str, object] = {}
     if config.mixed_prefill:
         forward_namespace["mixed_prefill"] = True
+    if config.expert_scale_compression is not None:
+        tuning_payload["expert_scale_compression"] = config.expert_scale_compression
+        forward_namespace["expert_scale_compression"] = config.expert_scale_compression
     if config.draft_head_quantization is not None:
         forward_namespace["draft_head_quantization"] = config.draft_head_quantization
     if config.gdp_quantization is not None:
         tuning_payload["gdp_quantization"] = config.gdp_quantization
         forward_namespace["gdp_quantization"] = config.gdp_quantization
+    if config.dense_quantization is not None:
+        tuning_payload["dense_quantization"] = config.dense_quantization
+        forward_namespace["dense_quantization"] = config.dense_quantization
     if config.packed_prefill:
         forward_namespace["packed_prefill"] = True
     if steering_sidecar_sha256 is not None:
@@ -2795,6 +2836,9 @@ def _preparation_identities(
     if config.mtp_local_window is not None:
         tuning_payload["mtp_local_window"] = config.mtp_local_window
         forward_namespace["mtp_local_window"] = config.mtp_local_window
+    if config.lm_head_quantization is not None:
+        tuning_payload["lm_head_quantization"] = config.lm_head_quantization
+        forward_namespace["lm_head_quantization"] = config.lm_head_quantization
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
     identity = hashlib.sha256(
         json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
@@ -2883,6 +2927,13 @@ def _configure_tiered_moe(
     """Configure tiered MoE offload or shared extents with MTP expert overlay isolation."""
     model_cfg: Mistral5Config = manifest.config
     include_mtp_moe = bool(config.mtp and model_cfg.mtp is not None and model_cfg.mtp.is_moe)
+    if (config.tiered_moe_offload.enabled or config.tiered_moe_offload.extents_dir is not None) and bool(
+        model_cfg.pruned_expert_hidden_dims
+    ):
+        raise ValueError(
+            "Tiered MoE offload (--enable-offload / --offload-extents-dir) does not support "
+            "pruned heterogeneous-width Mistral 5 checkpoints"
+        )
     num_moe_layers = sum(1 for block in model_cfg.blocks if block.is_moe) + (1 if include_mtp_moe else 0)
     max_decode_tokens = max(
         max(config.batch_capacities, default=1),
@@ -2989,12 +3040,16 @@ def prepare_rank(
                 prepare_b12x_moe=True,
                 draft_head_quantization=config.draft_head_quantization,
                 gdp_quantization=config.gdp_quantization,
+                dense_quantization=config.dense_quantization,
+                lm_head_quantization=config.lm_head_quantization,
+                expert_scale_compression=config.expert_scale_compression,
                 steering_sidecar=config.steering_sidecar,
                 tiered_packer=tiered.packer,
                 host_allocator=host_weight_allocator,
                 mtp_overlay=config.mtp_overlay,
                 load_mtp_indexer=(config.mtp_local_window is None),
                 core_storage=core_storage,
+                group=group,
                 progress=progress,
             )
             if config.language_model_only:
@@ -3059,10 +3114,14 @@ class _RankCleanup:
         self.tiered: TieredMoeAttachment | None = None
 
     def close(self) -> None:
-        if torch.cuda.is_available() and self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        for graph in self.graphs.values():
-            graph.reset()
+        drain_device = (
+            self.device if torch.cuda.is_available() and self.device.type == "cuda" else None
+        )
+        reset_failed_preparation_graphs(
+            self.graphs,
+            device=drain_device,
+            owners=(tuple(self.decoders), self.session, self.grammar_delivery, tuple(self.collectives), self.tiered),
+        )
         for decoder in dict.fromkeys(self.decoders):
             try:
                 decoder.close()
@@ -3529,6 +3588,14 @@ def _prepare_rank_body(
             session=session,
             device=device,
         )
+        prefill_idx_mx, prefill_idx_bf16 = decoder_indexer_q_scratch_flags(
+            weights,
+            min_shared_tokens,
+            max_shared_tokens,
+            activation_mode="auto",
+            session=session,
+            device=device,
+        )
         shared_logit_rows = max(1, config.packed_prefill_max_batch, config.mixed_max_samples)
         shared_full_logit_rows = max(
             1,
@@ -3551,6 +3618,8 @@ def _prepare_rank_body(
             allocate_intermediate=not prefill_all_fused,
             include_mxfp8_gdp_gated=prefill_gdp_mx,
             include_bf16_gdp_gated=prefill_gdp_bf16,
+            include_mxfp8_indexer_q=prefill_idx_mx,
+            include_bf16_indexer_q=prefill_idx_bf16,
             allocate_mxfp8=decoder_weights_have_mxfp8_inputs(weights),
             allocate_tiered_scratch=tiered.enabled,
             allocate_tiered_prefill_acc=tiered.enabled,
@@ -4169,6 +4238,12 @@ def _prepare_rank_body(
     if vision_weights is not None:
         weight_roots["vision"] = vision_weights
         weight_components["vision"] = "vision"
+    annotate_mistral5_weights(
+        weights,
+        vision=vision_weights,
+        lcm_shards=core_snapshot.current_lcm_shards(),
+        shares_resident_slabs=bool(tiered is not None and tiered.shares_resident_slabs),
+    )
     rebuild_weights = declare_weights(
         weight_roots,
         components=weight_components,
@@ -4180,6 +4255,7 @@ def _prepare_rank_body(
         *([workspaces.moe.tensor] if workspaces.moe is not workspaces.main else ()),
         *([vision_state.arena] if vision_state is not None else ()),
         *zero_scratch_tensors,
+        *(weights.expert_scale_scratch or ()),
     ]
     if spec_ctx is not None:
         zero_tensors.append(spec_ctx.shared_conv_snapshot)
