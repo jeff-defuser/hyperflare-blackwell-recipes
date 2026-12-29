@@ -88,7 +88,11 @@
   model card (`temperature=1.0`, `top_p=0.95`, `top_k=64`).
 - **Text precision and KV storage:** Target text layers support both
   `W4A16_NVFP4` and `MXFP8` (`weight_scale` or `weight_scale_inv`) attention
-  and output projections, `NVFP4` (W4A4) SwiGLU MLPs, `W4A16_NVFP4`/`NVFP4`
+  and output projections, calibrated `NVFP4` SwiGLU MLPs (using `auto`
+  A16-admitting activations on low-token decode/verify for `M <= 64` on SM120
+  and `M <= 32` on SM121 and `quantized` W4A4 above those thresholds, unless
+  `--native-dense-activations` is passed to force W4A4 across all row counts),
+  `W4A16_NVFP4`/`NVFP4`
   (expanded on load) or unquantized `BF16` embeddings, and `W4A16_NVFP4`,
   `MXFP8`, native per-tensor `FP8`, or unquantized `BF16` `lm_head`. When the
   checkpoint stores an unquantized `BF16` `lm_head`, `--online-mxfp8` repacks

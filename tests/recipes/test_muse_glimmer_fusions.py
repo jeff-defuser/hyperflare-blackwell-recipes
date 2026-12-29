@@ -1773,6 +1773,40 @@ def test_muse_glimmer_mlp_activation_mode_policy_cpu(monkeypatch):
     assert _mlp_activation_mode(64, cpu_dev) == "auto"
     assert _mlp_activation_mode(65, cpu_dev) == "quantized"
 
+    # Verify PreparedFeedForward passes the resolved activation_mode to PreparedMLP
+    # and that session.native_dense_activations=True restores quantized mode at low M.
+    from types import SimpleNamespace
+    from hyperflare_recipes.components import dense_epilogues
+    from hyperflare_recipes.recipes.muse_glimmer import decoder as glimmer_decoder
+
+    seen_modes: list[str] = []
+
+    class _StubMLP:
+        def __init__(self, *args, activation_mode, **kwargs):
+            seen_modes.append(activation_mode)
+
+        def functional(self, *, session):
+            return self
+
+    monkeypatch.setattr(glimmer_decoder, "PreparedMLP", _StubMLP)
+    fake_weights = SimpleNamespace(mlp_gate_up=object(), mlp_down=object())
+    for tokens, expected in ((8, "auto"), (64, "auto"), (256, "quantized")):
+        fake_scratch = SimpleNamespace(
+            normalized=torch.empty((tokens, 64), dtype=torch.bfloat16),
+            mlp_gate_up=object(),
+            mlp_act=object(),
+            mlp_partial=object(),
+        )
+        ffn = glimmer_decoder.PreparedFeedForward(
+            fake_weights, fake_scratch, runtime=None, coordinator=None, session=None, name="ffn", workspace=None
+        )
+        assert ffn.activation_mode == expected
+    assert seen_modes == ["auto", "auto", "quantized"]
+    # Confirm native_dense_activations=True overrides "auto" back to quantized execution at M=8.
+    native_sess = SimpleNamespace(native_dense_activations=True)
+    assert dense_epilogues.uses_quantized_dense_activation(8, activation_mode="auto", session=native_sess) is True
+    assert dense_epilogues.uses_quantized_dense_activation(8, activation_mode="auto", session=SimpleNamespace(native_dense_activations=False)) is False
+
 
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
