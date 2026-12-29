@@ -14,6 +14,7 @@ import triton.language as tl
 
 from ignition.preparation.persistent import persistent_copy
 
+from hyperflare_recipes.components.bpe_shadow_guard import apply_bpe_shadow_guard_verify
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
 from hyperflare_recipes.components.bf12_csr import with_bf12_csr_compilation_variant
 from hyperflare_recipes.components.collectives import PreparedAllReduce
@@ -402,11 +403,13 @@ class PreparedParallelDraftRound:
     fuse_decode_prologue = False
     deferred_vocab_norm = False
     supports_early_engram_publish = False
+    bpe_shadow_guard = None
+    _bpe_shadow_grammar_wait = None
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
                  reported_verification_width=None, point_mass_proposal=False,
-                 fuse_decode_prologue=None, deferred_vocab_norm=None):
+                 fuse_decode_prologue=None, deferred_vocab_norm=None, bpe_shadow_guard=None):
         self.owner, self.batch, self.width = owner, batch, width
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
         policy = getattr(owner, "policy", None)
@@ -429,6 +432,16 @@ class PreparedParallelDraftRound:
                 raise ValueError("vocabulary_top_k must be an integer in [1, 64]")
         self.vocabulary_top_k = vocabulary_top_k
         self.sparse_verification = vocabulary_top_k is not None
+        self.bpe_shadow_guard = (
+            bpe_shadow_guard
+            if (not proposal_only and bpe_shadow_guard is not None and bpe_shadow_guard.enabled)
+            else None
+        )
+        if self.bpe_shadow_guard is not None and (self.vocabulary_parallel or self.sparse_verification):
+            raise ValueError(
+                "bpe_shadow_guard requires full-vocabulary target logits "
+                "(not vocabulary-parallel or sparse verification)"
+            )
         self.name = name
         self.verification_dummy = verification_dummy
         tokens = batch * width if target_token_capacity is None else target_token_capacity
@@ -903,6 +916,15 @@ class PreparedParallelDraftRound:
             base_variant, decoder_head, draft_head
         )
         self._release_examples()
+        self._bpe_shadow_grammar_wait = None
+        if (
+            self.bpe_shadow_guard is not None
+            and not self.vocabulary_parallel
+            and not self.sparse_verification
+            and getattr(target, "_grammar_wait", None) is not None
+        ):
+            self._bpe_shadow_grammar_wait = target._grammar_wait
+            target._grammar_wait = None
 
     def _release_examples(self):
         self.validator.functional()
@@ -1930,6 +1952,25 @@ class PreparedParallelDraftRound:
                 if not (consume_inputs and name in ("safe_draft_probs", "safe_target_probs"))
             }
             target_logits = logits if use_compact else logits.view(b, w, -1)
+            if self.bpe_shadow_guard is not None:
+                if self._bpe_shadow_grammar_wait is not None:
+                    self._bpe_shadow_grammar_wait(target_logits)
+                apply_bpe_shadow_guard_verify(
+                    logits,
+                    self.bpe_shadow_guard,
+                    o.requests,
+                    row_slots,
+                    o.inputs.row_generations[:b],
+                    o.inputs.live_rows,
+                    batch=b,
+                    width=w,
+                    lengths=metadata.lengths,
+                    compact=use_compact,
+                    token_requests=metadata.requests if use_compact else None,
+                    token_positions=metadata.positions if use_compact else None,
+                    grammar_delivery=gd,
+                    row_offsets=row_offsets,
+                )
             compact_kwargs = {"sample_indices": metadata.sample_indices} if use_compact else {}
             offset_kwargs = {"row_offsets": row_offsets} if gd is not None else {}
             target.run(target_scratch, target_logits, candidates=proposal.drafts,
