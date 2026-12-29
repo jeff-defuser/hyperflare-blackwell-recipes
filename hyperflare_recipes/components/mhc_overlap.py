@@ -320,11 +320,11 @@ def _is_roce_fused_mhc_runtime(runtime) -> bool:
     if getattr(runtime, "_proxy", None) is None:
         return False
     try:
-        from ignition.components import roce
-        from ignition.components.roce import (
+        from b12x.comm.roce import (
             _cute_intrinsics as _roce_cute_intrinsics,
             _oneshot_cute as _roce_oneshot_cute,
         )
+        from ignition.components import roce
     except ImportError:
         return False
     if not isinstance(runtime, roce.AllReduce):

@@ -215,10 +215,50 @@ def test_selected_blocks_reject_tree_mask_before_planning(dtype, monkeypatch):
             mode="verify", width=4, session=None, workspace=None, name="target", **scales)
 
 
+class _FakeCudaTensor(torch.Tensor):
+    """CPU-backed tensor reporting ``cuda:0`` so CPU tests exercise CUDA-device paged_nvfp4 contracts."""
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor, cuda_index: int = 0):
+        tensor = torch.Tensor._make_subclass(cls, data, require_grad=False)
+        tensor._fake_device = torch.device("cuda", int(cuda_index))
+        return tensor
+
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+    @property
+    def device(self) -> torch.device:
+        return self._fake_device
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        if kwargs is None:
+            kwargs = {}
+        cuda_index = 0
+
+        def _unwrap(value):
+            nonlocal cuda_index
+            if isinstance(value, _FakeCudaTensor):
+                cuda_index = value._fake_device.index
+                return value.as_subclass(torch.Tensor)
+            if isinstance(value, tuple):
+                return tuple(_unwrap(item) for item in value)
+            if isinstance(value, list):
+                return [_unwrap(item) for item in value]
+            return value
+
+        result = func(*tuple(_unwrap(a) for a in args), **{k: _unwrap(v) for k, v in kwargs.items()})
+        if isinstance(result, torch.Tensor) and not isinstance(result, _FakeCudaTensor):
+            return _FakeCudaTensor(result, cuda_index=cuda_index)
+        return result
+
+
 def test_sparse_prefill_binds_native_union_scratch_and_selected_blocks():
     model = ModelConfig.from_dict(configuration())
     pool = ContinuationPool.for_model(model, SHARD, 3, 4, "cpu", kv_cache_dtype="nvfp4")
-    key, ks, value, vs = pool.nvfp4_kv_views("layer0", page_tokens=128, kv_heads=1, head_dim=128)
+    key, ks, value, vs = (_FakeCudaTensor(t) for t in pool.nvfp4_kv_views("layer0", page_tokens=128, kv_heads=1, head_dim=128))
     scratch = decoder.AttentionScratch.allocate(model, SHARD, 256, device="cpu", kv_cache_dtype=pool.kv_cache_dtype).rows(129)
     key_rows, value_rows, declaration_slots = scratch.write_rows
     assert key_rows.shape == value_rows.shape == (129, 1, 128)
@@ -226,13 +266,20 @@ def test_sparse_prefill_binds_native_union_scratch_and_selected_blocks():
     scratch.selected.fill_(-1)
     scratch.selected[:, -1, :2] = torch.tensor([1, 0])
     arena = ScratchArena("cpu")
-    reader = PreparedPagedAttention(scratch.query, key, value, torch.tensor([[3, 0]], dtype=torch.int32),
-        torch.tensor([129], dtype=torch.int32), torch.tensor([0, 129], dtype=torch.int32),
-        scratch.attended.view_as(scratch.query), k_scales=ks, v_scales=vs, selected_blocks=scratch.selected,
+    query = _FakeCudaTensor(scratch.query)
+    attended = _FakeCudaTensor(scratch.attended.view_as(scratch.query))
+    selected = _FakeCudaTensor(scratch.selected)
+    pages = _FakeCudaTensor(torch.tensor([[3, 0]], dtype=torch.int32))
+    lengths = _FakeCudaTensor(torch.tensor([129], dtype=torch.int32))
+    cu = _FakeCudaTensor(torch.tensor([0, 129], dtype=torch.int32))
+    reader = PreparedPagedAttention(query, key, value, pages, lengths, cu, attended,
+        k_scales=ks, v_scales=vs, selected_blocks=selected,
         mode="prefill", session=_recording_session(arena), workspace=arena, name="target")
     state = PreparedPagedNVFP4(reader.plan.query, paged_nvfp4.PagedNVFP4Config(), key.device, {},
-                              torch.zeros(16), torch.zeros((1, 16), dtype=torch.bfloat16))
-    workspace = [torch.empty(spec.shape, dtype=spec.dtype) for spec in state.scratch_specs()]
+                              _FakeCudaTensor(torch.zeros(16)),
+                              _FakeCudaTensor(torch.zeros((1, 16), dtype=torch.bfloat16)))
+    object.__setattr__(reader.plan, "_prepared", SimpleNamespace(closed=False, state=state))
+    workspace = [_FakeCudaTensor(torch.empty(spec.shape, dtype=spec.dtype)) for spec in state.scratch_specs()]
     bound = state.bind(plan=reader.plan, scratch=workspace, **reader.arguments)
     assert bound.msa_union_counts.shape[:1] == (1,)
     assert bound.msa_union_blocks.shape == bound.msa_union_masks.shape
@@ -242,15 +289,46 @@ def test_sparse_prefill_binds_native_union_scratch_and_selected_blocks():
 
 
 @pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
-def test_functional_nvfp4_requires_matching_selection(sparse):
+def test_functional_nvfp4_requires_matching_selection(sparse, monkeypatch):
+    from b12x.preparation import device as b12x_device
+    from b12x.preparation.types import DeviceIdentity
+
+    monkeypatch.setattr(
+        b12x_device,
+        "detect_device",
+        lambda _dev=None: b12x_device.DetectedDevice(
+            ordinal=0,
+            identity=DeviceIdentity(
+                vendor="nvidia",
+                compute_capability=(12, 0),
+                sm_count=188,
+                product_name="RTX PRO 6000",
+            ),
+        ),
+    )
+    def _wrap_cuda_factory(real_fn):
+        def _wrapped(*args, **kwargs):
+            device = kwargs.get("device")
+            if device is not None and torch.device(device).type == "cuda":
+                meta_kwargs = dict(kwargs, device="meta")
+                return _FakeCudaTensor(real_fn(*args, **meta_kwargs), cuda_index=torch.device(device).index or 0)
+            return real_fn(*args, **kwargs)
+
+        return _wrapped
+
+    monkeypatch.setattr(torch, "zeros", _wrap_cuda_factory(torch.zeros))
+    monkeypatch.setattr(torch, "empty", _wrap_cuda_factory(torch.empty))
     arena = ScratchArena("meta")
     session = _recording_session(arena)
     with torch.device("meta"):
-        q = torch.empty((4, 16, 128), dtype=torch.bfloat16)
-        key, ks, value, vs = (torch.empty((2, 128, 1, d), dtype=torch.uint8) for d in (64, 8, 64, 8))
-        selected = torch.empty((1, 4, 16), dtype=torch.int32)
-        reader = PreparedPagedAttention(q, key, value, torch.empty((1, 2), dtype=torch.int32),
-            torch.empty(1, dtype=torch.int32), torch.empty(2, dtype=torch.int32), torch.empty_like(q),
+        q = _FakeCudaTensor(torch.empty((4, 16, 128), dtype=torch.bfloat16))
+        key, ks, value, vs = (_FakeCudaTensor(torch.empty((2, 128, 1, d), dtype=torch.uint8)) for d in (64, 8, 64, 8))
+        selected = _FakeCudaTensor(torch.empty((1, 4, 16), dtype=torch.int32))
+        pages = _FakeCudaTensor(torch.empty((1, 2), dtype=torch.int32))
+        lengths = _FakeCudaTensor(torch.empty(1, dtype=torch.int32))
+        cu = _FakeCudaTensor(torch.empty(2, dtype=torch.int32))
+        out = _FakeCudaTensor(torch.empty_like(q))
+        reader = PreparedPagedAttention(q, key, value, pages, lengths, cu, out,
             k_scales=ks, v_scales=vs, selected_blocks=selected if sparse else None,
             mode="prefill", session=session, workspace=arena, name="target")
         operation = reader.functional(session=session, selected_blocks=None)

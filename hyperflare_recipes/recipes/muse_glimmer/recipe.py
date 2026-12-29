@@ -215,14 +215,17 @@ class MuseGlimmerParameters(RecipeParameters):
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if self.speculation is None or not context.world_size:
+            return weights_bytes
+        world = max(1, context.world_size)
         draft_head_fmt = self.draft_quantization.draft_head_quantization
-        if (
-            draft_head_fmt is not None
-            and self.speculation is not None
-            and self.speculation.draft_tokens > 0
-            and context.world_size
-        ):
-            weights_bytes += _draft_head_bytes(draft_head_fmt, context.world_size)
+        if draft_head_fmt is not None and self.speculation.draft_tokens > 0:
+            weights_bytes += _draft_head_bytes(draft_head_fmt, world)
+        if self.draft_quantization.draft_body_quantization == "nvfp4":
+            delta = _REPLICATED_NVFP4_CONV_BYTES - _BF16_CONV_BYTES // world
+            if getattr(context.checkpoint, "bf16_draft", False):
+                delta -= _BF16_DRAFT_DENSE_DELTA // world
+            weights_bytes = max(0, weights_bytes + delta)
         return weights_bytes
 
     def pinned_steering_sidecar_sha256(self) -> str | None:
@@ -244,20 +247,6 @@ class MuseGlimmerParameters(RecipeParameters):
                 raise UsageError(f"failed to read --steering-sidecar file {path}: {exc}") from exc
             digests[key] = digest
         return digest
-
-    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
-        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
-        if (
-            self.speculation is None
-            or self.draft_quantization.draft_body_quantization != "nvfp4"
-            or context.world_size is None
-        ):
-            return weights_bytes
-        world = max(1, context.world_size)
-        delta = _REPLICATED_NVFP4_CONV_BYTES - _BF16_CONV_BYTES // world
-        if getattr(context.checkpoint, "bf16_draft", False):
-            delta -= _BF16_DRAFT_DENSE_DELTA // world
-        return max(0, weights_bytes + delta)
 
     def manifest_parameters(self, context: ParameterContext):
         entries = list(super().manifest_parameters(context))
