@@ -184,7 +184,12 @@ alongside universal `ignition` flags (`--max-concurrency`,
   tensors with LCM weight-partition descriptors (leaving packed routed-expert
   buffers `Opaque` when resident slab sharing is active through
   `--enable-offload` or `--offload-extents-dir`, or when
-  `--expert-scale-compression csf` is enabled).
+  `--expert-scale-compression csf` is enabled). Multi-TP `muse_glimmer` exports
+  (`--tp 1,2`) annotate text decoder projections, embeddings, norms, KV scales,
+  DFlash-2 draft weights, vision, and steering tensors with LCM weight-partition
+  descriptors (falling back to `Opaque` for tail-padded vocabulary partitions,
+  online rank-local `draft_head`, and online rank-local BF16-to-NVFP4 draft
+  projections).
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`

@@ -3,14 +3,18 @@
 
 """Load the text projections for each rank from the mixed ModelOpt checkpoint."""
 
-from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, replace
 from functools import cached_property
 import json
 from pathlib import Path
 
 import torch
 
+from hyperflare_recipes.components.lcm_partitions import (
+    annotate_tree as _annotate_tree,
+    partition_2d as _partition_2d,
+    partition_segments_contiguous_bytes as _partition_segments_dim0,
+)
 from hyperflare_recipes.components.steering import SteeringSidecarV2
 from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
@@ -20,10 +24,7 @@ from hyperflare_recipes.components.weights import (
 )
 from ignition.preparation.persistent import allocated_tensor_bytes, persistent_copy, persistent_empty
 from ignition.preparation.rebuild_manifest import (
-    CONTAINER_FIELDS,
     Opaque,
-    PartitionPart,
-    Partitioned,
     Replicated,
     annotate_partition,
     partition_dim0,
@@ -338,111 +339,6 @@ class GlimmerLoader(DirectWeightLoader):
         return LayerWeights(qkv, output, *norms, gate_up, down, k_scale=k_scale, v_scale=v_scale)
 
 
-def _annotate_tree(value: object, spec: Replicated | Partitioned | Opaque, *, seen: set[int] | None = None) -> None:
-    """Attach ``spec`` to every ``torch.Tensor`` reachable through declared weight containers."""
-    if isinstance(value, torch.Tensor):
-        annotate_partition(value, spec)
-        return
-    if value is None:
-        return
-    if seen is None:
-        seen = set()
-    obj_id = id(value)
-    if obj_id in seen:
-        return
-    seen.add(obj_id)
-    type_key = f"{type(value).__module__}.{type(value).__qualname__}"
-    if type_key in CONTAINER_FIELDS:
-        children = (getattr(value, name) for name in CONTAINER_FIELDS[type_key])
-    elif isinstance(value, Mapping):
-        children = (child for key, child in value.items() if isinstance(key, (str, int)))
-    elif isinstance(value, (tuple, list)):
-        children = iter(value)
-    elif isinstance(value, torch.nn.Module):
-        children = (
-            *(value._parameters.values()),
-            *(value._buffers.values()),
-            *(value._modules.values()),
-        )
-    elif is_dataclass(value) and not isinstance(value, type):
-        children = (getattr(value, f.name) for f in fields(value))
-    else:
-        return
-    for child in children:
-        _annotate_tree(child, spec, seen=seen)
-
-
-def _partition_segments_dim0(
-    tensor: torch.Tensor,
-    lcm_shards: int,
-    shard_indices: tuple[int, ...],
-    segment_units: tuple[int, ...],
-) -> Partitioned:
-    """Partition contiguous physical bytes formed by concatenating dim-0 segments."""
-    count = len(shard_indices)
-    total_units = sum(segment_units)
-    total_bytes = tensor.numel() * tensor.element_size()
-    if (
-        count <= 0
-        or total_units <= 0
-        or total_bytes % total_units != 0
-        or any(units <= 0 or units % count != 0 for units in segment_units)
-    ):
-        raise ValueError(
-            f"cannot partition {total_bytes} bytes across segments {segment_units} and {count} shards"
-        )
-    unit_bytes = total_bytes // total_units
-    parts: list[PartitionPart] = []
-    offset = 0
-    for units in segment_units:
-        part_bytes = (units // count) * unit_bytes
-        for pos, shard_index in enumerate(shard_indices):
-            parts.append(
-                PartitionPart(
-                    shard_index=shard_index,
-                    byte_offset=offset + pos * part_bytes,
-                    outer_rows=1,
-                    outer_stride_bytes=part_bytes,
-                    atom_row_bytes=part_bytes,
-                )
-            )
-        offset += units * unit_bytes
-    return Partitioned(lcm_shards=lcm_shards, parts=tuple(parts))
-
-
-def _partition_2d(
-    tensor: torch.Tensor,
-    lcm_shards: int,
-    shard_indices: tuple[int, ...],
-    *,
-    outer_rows: int,
-) -> Partitioned:
-    """Partition contiguous physical bytes across ``outer_rows`` rows split across ``shard_indices``."""
-    count = len(shard_indices)
-    total_bytes = tensor.numel() * tensor.element_size()
-    if outer_rows <= 0 or total_bytes % outer_rows != 0:
-        raise ValueError(f"tensor byte size {total_bytes} is not divisible by outer_rows={outer_rows}")
-    outer_stride_bytes = total_bytes // outer_rows
-    if count <= 0 or outer_stride_bytes % count != 0:
-        raise ValueError(
-            f"outer_stride_bytes {outer_stride_bytes} is not divisible by {count} shard indices"
-        )
-    atom_row_bytes = outer_stride_bytes // count
-    return Partitioned(
-        lcm_shards=lcm_shards,
-        parts=tuple(
-            PartitionPart(
-                shard_index=shard_index,
-                byte_offset=pos * atom_row_bytes,
-                outer_rows=outer_rows,
-                outer_stride_bytes=outer_stride_bytes,
-                atom_row_bytes=atom_row_bytes,
-            )
-            for pos, shard_index in enumerate(shard_indices)
-        ),
-    )
-
-
 def _annotate_linear_segments_dim0(
     linear,
     lcm_shards: int,
@@ -467,7 +363,9 @@ def _annotate_linear_segments_dim0(
             and int(linear.shape[0]) == total_rows
             and all(rows > 0 and rows % count == 0 for rows in segment_rows)
         ):
-            annotate_partition(linear, _partition_segments_dim0(linear, lcm_shards, shard_indices, segment_rows))
+            annotate_partition(
+                linear, _partition_segments_dim0(linear, lcm_shards, shard_indices, segment_units=segment_rows)
+            )
         else:
             annotate_partition(linear, opaque)
         return
@@ -497,7 +395,9 @@ def _annotate_linear_segments_dim0(
         and all(rows > 0 and rows % count == 0 for rows in segment_rows)
     )
     if unpadded and values.is_contiguous():
-        annotate_partition(values, _partition_segments_dim0(values, lcm_shards, shard_indices, segment_rows))
+        annotate_partition(
+            values, _partition_segments_dim0(values, lcm_shards, shard_indices, segment_units=segment_rows)
+        )
     else:
         annotate_partition(values, opaque)
 
@@ -508,7 +408,7 @@ def _annotate_linear_segments_dim0(
             and (scale_rows.numel() * scale_rows.element_size()) % total_rows == 0
         ):
             annotate_partition(
-                scale_rows, _partition_segments_dim0(scale_rows, lcm_shards, shard_indices, segment_rows)
+                scale_rows, _partition_segments_dim0(scale_rows, lcm_shards, shard_indices, segment_units=segment_rows)
             )
         else:
             annotate_partition(scale_rows, opaque)
@@ -523,7 +423,7 @@ def _annotate_linear_segments_dim0(
         and (scale_mma.numel() * scale_mma.element_size()) % m_tiles == 0
     ):
         annotate_partition(
-            scale_mma, _partition_segments_dim0(scale_mma, lcm_shards, shard_indices, tile_segments)
+            scale_mma, _partition_segments_dim0(scale_mma, lcm_shards, shard_indices, segment_units=tile_segments)
         )
     else:
         annotate_partition(scale_mma, opaque)
