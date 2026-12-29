@@ -179,6 +179,7 @@ jobs:
             tests/components/test_compressed_mla_split_swa.py \
             tests/components/test_functional_speculative_sampling.py \
             tests/components/test_speculative_grammar_masks.py \
+            tests/components/test_speculation_wrap_triton_aliasing.py \
             tests/components/test_vocabulary_filter.py \
             tests/components/test_vocabulary_nvfp4_scale_search.py \
             tests/components/test_shortlist_topk.py \
@@ -204,6 +205,7 @@ jobs:
             tests/components/test_ring_commit.py \
             tests/components/test_host_embedding.py \
             tests/components/test_gated_compression_ptx.py \
+            tests/components/test_swa_and_gated_compression_host_contracts.py \
             tests/components/test_ds41_canonical_presplit.py \
             tests/components/test_w4a8_canonical_presplit_fleet.py \
             tests/components/test_decode_gemv.py \
@@ -249,6 +251,7 @@ jobs:
             tests/recipes/test_qwen38_native_mxfp8_lmhead.py \
             tests/components/test_candidate_rows.py \
             tests/components/test_bf16_nvfp4_batch_staging.py \
+            tests/components/test_bf16_experts_single_token.py \
             tests/recipes/test_qwen38_public_qsa_api.py
       - name: Run CPU prefill-routing regressions
         env:
@@ -312,6 +315,7 @@ jobs:
             tests/recipes/test_muse_glimmer_mixed_precision.py \
             tests/recipes/test_muse_glimmer_fusions.py \
             tests/recipes/test_glm53_weights.py \
+            tests/recipes/test_inkling2_weights_batch.py \
             tests/recipes/test_glm53_kda_projections.py \
             tests/recipes/test_glm53_row_shard_prefill.py \
             tests/recipes/test_glm53_draft_norm.py \
@@ -355,6 +359,7 @@ jobs:
             tests/recipes/test_qwen38_moe.py \
             tests/recipes/test_qwen38_shared_expert_schedule.py \
             tests/recipes/test_qwen38_exact_checkpoints.py \
+            tests/recipes/test_qwen38_weights.py \
             tests/recipes/test_qwen38_state.py \
             tests/recipes/test_ovis_ocr3.py \
             tests/recipes/test_step5.py \

@@ -146,6 +146,9 @@ def test_mtp_weight_loader_loads_and_validates_kv_scales(monkeypatch: pytest.Mon
     loader = object.__new__(MTPWeightLoader)
     loader._sources = dict.fromkeys(tensors)
     loader.load_tensor = lambda path, *, temporary=False: tensors[path]
+    loader.load_tensors = lambda names, *, extents=None, temporary=False: tuple(
+        loader.load_tensor(name, temporary=temporary) for name in names
+    )
 
     scales = loader.load_qsa_kv_scales("mtp.layers.0.self_attn")
     assert set(scales) == {"k_scale", "v_scale"}

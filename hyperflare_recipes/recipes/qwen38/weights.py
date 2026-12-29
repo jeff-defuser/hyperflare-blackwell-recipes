@@ -469,13 +469,19 @@ class QwenWeightLoader(DirectWeightLoader):
         import torch
         from ignition.preparation.persistent import persistent_copy
 
-        scales: dict[str, object] = {}
-        for key, name in (("k_scale", k_scale_name), ("v_scale", v_scale_name)):
-            scale = self.load_tensor(name, temporary=True).reshape(1).to(torch.float32)
-            if not bool(torch.isfinite(scale).all() and (scale > 0).all()):
-                raise CheckpointError(f"{name}: KV cache scale must be finite and positive")
-            scales[key] = persistent_copy(scale)
-        return scales
+        k_raw, v_raw = self.load_tensors((k_scale_name, v_scale_name), temporary=True)
+        k_scale = k_raw.reshape(1).to(torch.float32)
+        v_scale = v_raw.reshape(1).to(torch.float32)
+        pair = torch.cat((k_scale, v_scale))
+        bad_k, bad_v = (~(torch.isfinite(pair) & (pair > 0))).tolist()
+        if bad_k:
+            raise CheckpointError(f"{k_scale_name}: KV cache scale must be finite and positive")
+        if bad_v:
+            raise CheckpointError(f"{v_scale_name}: KV cache scale must be finite and positive")
+        return {
+            "k_scale": persistent_copy(k_scale),
+            "v_scale": persistent_copy(v_scale),
+        }
 
     def load_qsa_projections(self, prefix: str) -> dict[str, Weight]:
         from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
