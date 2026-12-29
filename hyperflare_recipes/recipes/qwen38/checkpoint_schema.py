@@ -244,7 +244,7 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
         fmt, mode = expert_format(quantization, f"{prefix}.experts")
         if fmt == "nvfp4" and entry.get("storage") == "compressed_tensors":
             expert_quant = "COMPRESSED_W4A16_NVFP4" if mode == "a16" else "COMPRESSED_NVFP4"
-        elif fmt == "nvfp4_csf":
+        elif fmt == "nvfp4_csf" and not mtp:
             expert_quant = "CSF_SLAB" if entry["weight_scale_encoding"] == "csf" else "CSF"
         elif fmt == "mxfp8" and not mtp:
             expert_quant = "MXFP8"
