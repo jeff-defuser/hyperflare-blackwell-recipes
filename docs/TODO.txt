@@ -1486,3 +1486,11 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     serving parity on stock Flare. Unit, Triton kernel, `CUDAGraph`, and stock
     `flare_heliopause.EmbeddingTables` / `GraphExecutor` round-trip checks are
     verified on SM121.
+
+[ ] Extend `deepseek41` `ignition rebuild` (`PreparedWeightImporter`) beyond
+    resident MXFP4 / CSF DSpark FP8-Engram cores to cover EXL3, TrellisMX /
+    external-extent, tiered MoE offload (`--enable-offload`), DFly2, NVFP4
+    Engram (`--engram-quantization nvfp4`), and SM103 topologies, and qualify
+    unified multi-TP and discrete SM120 rebuilds alongside the existing 4x GB10
+    TP4 `--reuse-weights` verification. Close once those rebuild modes and
+    topologies pass exported-core parity and native serving checks.

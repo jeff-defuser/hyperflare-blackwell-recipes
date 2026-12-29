@@ -794,6 +794,7 @@ def test_tables_prepare_nvfp4_end_to_end_cpu_and_disk_precheck(tmp_path, monkeyp
     monkeypatch.setattr(ds41_engram.EngramInputs, "allocate", staticmethod(_cpu_inputs_allocate))
 
     # 1. Verify disk_usage precheck fails fast when free space is below required bytes.
+    monkeypatch.setattr(ds41_engram, "_is_ram_backed_filesystem", lambda _p: False)
     orig_disk_usage = shutil.disk_usage
     monkeypatch.setattr(shutil, "disk_usage", lambda _p: SimpleNamespace(total=1024, used=1024, free=1024))
     with pytest.raises(RuntimeError, match="insufficient free space"):

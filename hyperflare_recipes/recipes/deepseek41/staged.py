@@ -5676,7 +5676,11 @@ class _RowShardStemStage:
         token_scale = getattr(metadata, "steering_scale", None)
         if getattr(decoder.weights, "steering", None) is not None and token_scale is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
-        steer_views = decoder._steering_scale_views(token_scale) if self.steer_layout is not None else None
+        steer_views = (
+            decoder._steering_scale_views(token_scale)
+            if hasattr(decoder, "_steering_scale_views")
+            else None
+        ) if self.steer_layout is not None else None
         dev = metadata.token_ids.device
 
         defer_l15_publish = bool(getattr(decoder, "defer_l15_engram_publish", False))
@@ -6515,7 +6519,11 @@ class _RowShardMonolithicEncoderBoundaryStage:
         token_scale = getattr(source_metadata, "steering_scale", None)
         if getattr(decoder.weights, "steering", None) is not None and token_scale is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
-        steer_views = decoder._steering_scale_views(token_scale)
+        steer_views = (
+            decoder._steering_scale_views(token_scale)
+            if hasattr(decoder, "_steering_scale_views")
+            else None
+        )
         defer_l15_publish = bool(getattr(decoder, "defer_l15_engram_publish", False))
         raw_history = (
             decoder.table_requests.publish_first_layer(source_metadata)
