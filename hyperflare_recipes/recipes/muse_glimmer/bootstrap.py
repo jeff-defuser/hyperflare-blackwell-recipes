@@ -24,6 +24,7 @@ from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIEL
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
+from ignition.preparation import core_snapshot
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
@@ -65,7 +66,7 @@ from .vision import (
     VisionInputs,
     VisionScratch,
 )
-from .weights import ModelWeights
+from .weights import ModelWeights, annotate_muse_glimmer_weights
 
 
 @dataclass(frozen=True)
@@ -784,6 +785,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             disposable.append(forward.decoder.scratch_tensors())
         if hasattr(forward, "encoder") and hasattr(forward.encoder, "scratch_tensors"):
             disposable.append(forward.encoder.scratch_tensors())
+    annotate_muse_glimmer_weights(weights, lcm_shards=core_snapshot.current_lcm_shards())
     return PreparedModel(
         rebuild_weights=declare_weights(
             weights,
