@@ -324,6 +324,14 @@ def test_native_mxfp8_config_auto_resolves_weight_scale_inv_for_linears_and_expe
     monkeypatch.setattr(moe, "plan_weights", lambda **kwargs: SimpleNamespace(**kwargs))
     monkeypatch.setattr(moe, "prepare_weights", lambda **kwargs: SimpleNamespace(**kwargs))
 
+    assert loader._resolve_scale_name("weight_scale") == "weight_scale_inv"
+
+    modelopt_dir = tmp_path / "modelopt"
+    modelopt_dir.mkdir()
+    (modelopt_dir / "config.json").write_text(json.dumps(config({"q": {"quant_algo": "MXFP8", "group_size": 32}})))
+    modelopt_loader = DirectWeightLoader(SimpleNamespace(snapshot=modelopt_dir, metadata_path=modelopt_dir), "cpu")
+    assert modelopt_loader._resolve_scale_name("weight_scale") == "weight_scale"
+
     loader._sources["lm_head.weight"] = torch.zeros((4, 32), dtype=torch.bfloat16)
     assert loader.linear_format("lm_head") == "bfloat16"
 
