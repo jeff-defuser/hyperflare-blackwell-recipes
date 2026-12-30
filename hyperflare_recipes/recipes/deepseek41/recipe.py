@@ -949,9 +949,10 @@ class DeepSeek41Parameters(RecipeParameters):
             and _trellismx_sidecar_bytes(context.checkpoint) is None
             and self.resolve_policy(context).memory.tight_vram_export
         ):
-            # TP=3 all-resident (HOT=384) CSF MXFP4 on 96 GiB SM120 GPUs reserves physical
-            # headroom via tight tuning growth + VMM scratch splitting; drop base planning
-            # headroom so large chunks (up to PREFILL=18432) preserve >= 2.1M KV tokens.
+            # TP=3 all-resident (HOT=384) CSF MXFP4 with tight_vram_export (96 GiB SM120
+            # PCIe and 128 GiB SM121 RoCE) reserves physical headroom via tight tuning
+            # growth + VMM scratch splitting (plus integrated host headroom on SM121);
+            # drop base planning headroom so large chunks preserve KV capacity.
             return 0
         if (
             not self.tiered_moe_offload.enabled
@@ -1467,6 +1468,7 @@ RECIPE = Recipe(
         vision=VisionParameters(),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
+    verification_rows=0,
     max_images=4,
     image_bytes=32 << 20,
     ranks=_rank_costs_table(3_043_840),
