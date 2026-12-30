@@ -94,7 +94,12 @@ def m5_transport_for_tokens(compile_tokens: int, world_size: int) -> tuple[str, 
 
 
 def resolve_m5_channel(runtime):
-    """Resolve the live single-channel PCIeOneshotAllReduce across eager, raw CUDA graphs, and pool.capture()."""
+    """Resolve the live single-channel PCIeOneshotAllReduce across eager, raw CUDA graphs, and pool.capture().
+
+    Kept recipe-local (shared by persistent_gdp, persistent_finish, and persistent_routed)
+    so Mistral 5's 3-bank Lamport tile-AR sentinel channel stays decoupled from the shared
+    ``components/persistent_decode.py`` DeepSeek/Kimi ABI.
+    """
     if runtime is None or collectives._roce(runtime):
         return None
     if getattr(runtime, "algorithm", None) == "oneshot" and getattr(runtime, "single_channel", False):

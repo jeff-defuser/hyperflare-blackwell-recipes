@@ -74,20 +74,6 @@ declare_container_fields(
         "alpha2",
     ),
 )
-declare_container_fields(
-    "flashinfer.experimental.b12x.decode._mistral5_compact.Mistral5CompactMoEWeights",
-    (
-        "w1_rp",
-        "w1_csf_storage",
-        "expert_n128_off",
-        "expert_k_live",
-        "expert_k_off",
-        "w2_t",
-        "w2_s_row",
-        "alpha1",
-        "alpha2",
-    ),
-)
 
 from .config import DSAConfig, FusedBlockSpec, Mistral5Config
 from .localspark import (

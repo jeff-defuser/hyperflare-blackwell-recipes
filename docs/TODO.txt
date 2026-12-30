@@ -1655,3 +1655,18 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     2x SM121 RoCE are verified. Close once matched isolated unfused-vs-fused
     exported-core `flare run` parity and latency measurements pass on target
     topologies and are recorded in `docs/models/mistral.md`.
+
+[ ] Qualify Mistral 5 SM120 persistent decode/MTP megakernels
+    (`PreparedMistral5GdpWoAr`, `PreparedMistral5RoutedLocal`,
+    `PreparedMistral5Finish`), Fast PCIe `--dcp-size {2,4}` + prefill KV
+    reconstruction (`PreparedMistral5DCPRecon`), single-sequence
+    `_DualMicrobatchPrefill`, and Compact-Sparse C2 (`--moe-w2-compact
+    {auto,e4m1,e3m1}`) through isolated single-variable `ignition export` and
+    live `flare run CORE` serving A/B benchmarks with tested commit SHAs and
+    reproducible commands on SM120 and SM121 (`nemochonk-nano` TP1/TP2 and
+    `nemochonk-flash` TP4/TP8). Measure and record `nemochonk-flash`
+    KL-divergence parity for lossy 5-bit `e3m1` and `auto` (and lossless
+    6-bit `e4m1`) against unmodified native MXFP4 weights, and add GPU
+    numerical-parity + clamped-SM capture tests for `persistent_{gdp,routed,finish}.py`.
+    Close once isolated A/B serving benchmarks, Flash-422B C2 KLD parity, and
+    CUDA parity tests pass and are recorded in `docs/models/mistral.md`.

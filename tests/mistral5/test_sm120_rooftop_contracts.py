@@ -830,7 +830,7 @@ def test_persistent_routed_and_compact_prefill_propagate_reserve_sms_and_arena_c
 
     # PreparedMistral5CompactPrefillExperts must ALSO propagate reserve_sms (never `del reserve_sms`).
     compact_w = Mistral5CompactMoEWeights(
-        w1_rp=torch.zeros((16,), dtype=torch.uint8),
+        w1_rp=torch.zeros((16, 2, 4, 4, 32, 4), dtype=torch.int32),
         w1_csf_storage=torch.zeros((16,), dtype=torch.uint8),
         w1_csf_codes_off=0,
         w1_csf_pb_off=0,
@@ -839,8 +839,8 @@ def test_persistent_routed_and_compact_prefill_propagate_reserve_sms_and_arena_c
         expert_n128_off=torch.zeros((17,), dtype=torch.int32),
         expert_k_live=torch.zeros((16,), dtype=torch.int32),
         expert_k_off=torch.zeros((17,), dtype=torch.int32),
-        w2_t=torch.zeros((16,), dtype=torch.uint8),
-        w2_s_row=torch.zeros((16,), dtype=torch.uint8),
+        w2_t=torch.zeros((2048, 48), dtype=torch.int32),
+        w2_s_row=torch.zeros((16, 256), dtype=torch.uint8),
         alpha1=torch.ones((16,), dtype=torch.float32),
         alpha2=torch.ones((16,), dtype=torch.float32),
         experts=16,
@@ -1052,3 +1052,441 @@ def test_no_duplicate_expert_scale_compression_in_bootstrap() -> None:
     id_src = inspect.getsource(m5_boot._preparation_identities)
     assert id_src.count('tuning_payload["expert_scale_compression"]') == 1
     assert id_src.count('tuning_payload["moe_w2_compact"]') == 1
+
+
+# ---------------------------------------------------------------------------
+# Round-3 Blocker #2: persistent_gdp + fallback PreparedLatentMoE register_parallel
+# ---------------------------------------------------------------------------
+
+
+def test_persistent_gdp_registers_parallel_against_fallback_latent_moe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When persistent_gdp is active (skip_proj_out=True) and MoE falls back to PreparedLatentMoE, register_parallel fires."""
+    from hyperflare_recipes.recipes.mistral5.weights import LatentMoEWeights
+
+    tokens, dim, d_lat = 4, 128, 64
+    parallel_regs: list[tuple[object, object, int]] = []
+
+    class _TrackingArena(ScratchArena):
+        def register_parallel(self, a, b, *, reserve_sms=0):
+            parallel_regs.append((a, b, int(reserve_sms)))
+
+    gdp_plan_sentinel = object()
+    moe_plan_sentinel = object()
+
+    class _FakePersistentGDP:
+        def __init__(self, *a, **kw):
+            self.plan = gdp_plan_sentinel
+
+    class _FakeGDP:
+        def __init__(self, *a, skip_proj_out=False, **kw):
+            assert skip_proj_out is True
+            # Mirrors PreparedGDP(skip_proj_out=True) setting all_reduce = None.
+            self.all_reduce = None
+            self.recurrent_plan = None
+            self._use_gated_mx = False
+
+    class _FakeMoE:
+        def __init__(self, *a, **kw):
+            self.has_routed_collective = True
+            self.has_fused_collective = True
+            self.shared_all_reduce = None
+            self.routed_all_reduce = None
+            self.experts = SimpleNamespace(plan=moe_plan_sentinel)
+
+    monkeypatch.setattr(m5_decoder, "PreparedEmbedding", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(m5_decoder, "PreparedWideWriteDualRead", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(
+        m5_decoder,
+        "inspect_mistral5_gdp_wo_ar",
+        lambda *a, **kw: (SimpleNamespace(input_is_mxfp8=False), torch.zeros(1), torch.zeros(1)),
+    )
+    monkeypatch.setattr(m5_decoder, "PreparedGDP", _FakeGDP)
+    monkeypatch.setattr(m5_decoder, "PreparedMistral5GdpWoAr", _FakePersistentGDP)
+    monkeypatch.setattr(m5_decoder, "inspect_mistral5_routed_local", lambda *a, **kw: None)
+    monkeypatch.setattr(m5_decoder, "inspect_mistral5_finish", lambda *a, **kw: None)
+    monkeypatch.setattr(m5_decoder, "PreparedLatentMoE", _FakeMoE)
+    monkeypatch.setattr(m5_decoder, "_collective_reserve_sms", lambda _rt: 6)
+    monkeypatch.setattr(m5_decoder, "prepare_triton", lambda *a, **kw: SimpleNamespace(compiled=object()))
+    monkeypatch.setattr(m5_decoder, "decoder_weights_support_fused_w2_mxfp8", lambda *a, **kw: False)
+    monkeypatch.setattr(m5_decoder, "decoder_weights_have_mxfp8_inputs", lambda *a, **kw: False)
+    monkeypatch.setattr(m5_decoder, "decoder_weights_have_tiered_moe", lambda *a, **kw: False)
+    monkeypatch.setattr(
+        m5_decoder.side_streams,
+        "register",
+        lambda fn, name, dev, **kw: SimpleNamespace(close=lambda: None),
+    )
+
+    spec = FusedBlockSpec(
+        block_idx=0,
+        mixer_sublayer_idx=0,
+        ffn_sublayer_idx=1,
+        ffn_weight_layer_idx=1,
+        mixer_type="gdp",
+        ffn_type="moe",
+        use_sparse=False,
+        has_indexer=False,
+        has_shortcut_moe=True,
+    )
+    cfg = SimpleNamespace(
+        dim=dim,
+        head_dim=64,
+        hidden_dim=128,
+        n_heads=2,
+        n_kv_heads=1,
+        vocab_size=256,
+        norm_eps=1e-5,
+        squared_relu_tanh_clamp_scale=16.0,
+        unemb_logits_in_fp32=True,
+        wide_residual=SimpleNamespace(num_residuals=3, max_forget=0.1),
+        gdp=GDPConfig(
+            n_qk_heads=2,
+            n_v_heads=2,
+            qk_head_dim=32,
+            v_head_dim=32,
+            conv_kernel_size=4,
+            output_gate="silu",
+            decay_activation="softplus",
+            decay_lower_bound=None,
+            num_householder=1,
+        ),
+        dsa=SimpleNamespace(topk=4, n_heads=2, head_dim=32, fp8_kv_cache=True),
+        moe=SimpleNamespace(
+            num_experts=8,
+            num_experts_per_tok=2,
+            expert_latent_dim=d_lat,
+            shared_intermediate_dim=128,
+            routed_scale=1.0,
+            renorm_strategy="NORMALIZED_SIGMOID",
+            router_bias_space="score",
+            expert_latent_rms_norm=True,
+        ),
+        blocks=(spec,),
+    )
+    z3 = torch.zeros((3,), dtype=torch.float32)
+    zn = torch.ones((dim,), dtype=torch.bfloat16)
+    conn = SimpleNamespace(read_logit=z3, write_logit=z3, retention_logit=z3)
+    ffn = object.__new__(LatentMoEWeights)
+    object.__setattr__(ffn, "shortcut_read_logit", z3)
+    object.__setattr__(ffn, "shortcut_norm", zn)
+    object.__setattr__(
+        ffn,
+        "shared_experts",
+        SimpleNamespace(w1=torch.zeros((1, 1), dtype=torch.bfloat16), w2=torch.zeros((1, 1), dtype=torch.bfloat16)),
+    )
+    block = SimpleNamespace(
+        spec=spec,
+        mixer=SimpleNamespace(wqkv_gate=torch.zeros((1, 1), dtype=torch.bfloat16), wo=torch.zeros((1, 1), dtype=torch.bfloat16)),
+        attention_connection=conn,
+        attention_norm=zn,
+        ffn=ffn,
+        ffn_connection=conn,
+        ffn_norm=zn,
+    )
+    weights = SimpleNamespace(
+        config=cfg,
+        shard=TensorParallelShard(0, 2),
+        blocks=(block,),
+        embedding=torch.zeros((cfg.vocab_size, dim), dtype=torch.bfloat16),
+        lm_head=torch.zeros((cfg.vocab_size, dim), dtype=torch.bfloat16),
+        readout_logit=z3,
+        norm=zn,
+        steering=None,
+    )
+    pool = SimpleNamespace(
+        include_donor_indices=False,
+        gdp=lambda _i: SimpleNamespace(),
+        gdp_recurrent_address_tables=lambda **_kw: (
+            torch.zeros((1,), dtype=torch.int64),
+            torch.zeros((1,), dtype=torch.int64),
+        ),
+    )
+    meta = m5_decoder.Mistral5Metadata.allocate(tokens, max_seqs=1, max_pages_per_seq=2, device="cpu")
+    ws_main = _TrackingArena("cpu")
+    ws_moe = _TrackingArena("cpu")
+    m5_decoder.PreparedMistral5Decoder(
+        weights,
+        pool,
+        meta,
+        mode="decode",
+        session=SimpleNamespace(),
+        workspace=ws_main,
+        moe_workspace=ws_moe,
+        stream_overlap=True,
+        compute_logits=False,
+        runtime=SimpleNamespace(world_size=2),
+    )
+    assert (gdp_plan_sentinel, moe_plan_sentinel, 6) in parallel_regs
+
+
+# ---------------------------------------------------------------------------
+# Round-3 Blocker #3: DecoderScratch.split_two_halves MXFP8 indexer-q sharing
+# ---------------------------------------------------------------------------
+
+
+def test_decoder_scratch_split_two_halves_shares_mxfp8_indexer_q_without_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """split_two_halves propagates include_mxfp8_indexer_q/include_bf16_indexer_q and aliases q_mx onto ffn_mx."""
+    tokens, dim = 512, 256
+    cfg = SimpleNamespace(
+        dim=dim,
+        head_dim=64,
+        hidden_dim=512,
+        n_heads=4,
+        n_kv_heads=1,
+        vocab_size=256,
+        norm_eps=1e-5,
+        squared_relu_tanh_clamp_scale=16.0,
+        unemb_logits_in_fp32=True,
+        wide_residual=SimpleNamespace(num_residuals=3, max_forget=0.1),
+        gdp=GDPConfig(
+            n_qk_heads=4,
+            n_v_heads=4,
+            qk_head_dim=64,
+            v_head_dim=64,
+            conv_kernel_size=4,
+            output_gate="silu",
+            decay_activation="softplus",
+            decay_lower_bound=None,
+            num_householder=1,
+        ),
+        dsa=DSAConfig(
+            topk=512,
+            n_heads=4,
+            head_dim=128,
+            rope_head_dim=64,
+            match_nope=False,
+            ssmax_scaling=False,
+            norm_eps=1e-5,
+            sharing=None,
+            fp8_indexer=True,
+            fp8_kv_cache=True,
+        ),
+        moe=SimpleNamespace(
+            num_experts=8,
+            num_experts_per_tok=2,
+            expert_latent_dim=128,
+            shared_intermediate_dim=256,
+            routed_scale=1.0,
+            renorm_strategy="NORMALIZED_SIGMOID",
+            router_bias_space="score",
+            expert_latent_rms_norm=True,
+        ),
+    )
+
+    scratch = m5_decoder.DecoderScratch.allocate(
+        tokens,
+        cfg,
+        "cpu",
+        world_size=2,
+        compute_logits=False,
+        allocate_mxfp8=True,
+        include_mxfp8_indexer_q=True,
+        include_bf16_indexer_q=False,
+    )
+    assert scratch.ffn_mx is not None
+    assert scratch.sparse_mqa.indexer is not None
+    assert scratch.sparse_mqa.indexer.q_normed is None
+    assert scratch.sparse_mqa.indexer.q_mx is scratch.ffn_mx
+
+    halves = scratch.split_two_halves(
+        cfg,
+        world_size=2,
+        include_mxfp8_gdp_gated=False,
+        include_bf16_gdp_gated=True,
+        allocate_w2_mx=False,
+        allocate_intermediate=True,
+        include_mxfp8_indexer_q=True,
+        include_bf16_indexer_q=False,
+    )
+    assert halves is not None, "split_two_halves must fit inside overlay_slab when BF16 q_normed is omitted"
+    s0, s1 = halves
+    for half_scratch in (s0, s1):
+        assert half_scratch.ffn_mx is not None
+        assert half_scratch.sparse_mqa.indexer is not None
+        assert half_scratch.sparse_mqa.indexer.q_normed is None
+        assert half_scratch.sparse_mqa.indexer.q_mx is half_scratch.ffn_mx
+        assert half_scratch.sparse_mqa.indexer.q_mx.values.shape == (tokens // 2, dim)
+        assert half_scratch.sparse_mqa.indexer.q_mx.values.untyped_storage().data_ptr() == (
+            scratch.ffn_mx.values.untyped_storage().data_ptr()
+        )
+    # Row slices must be strictly disjoint between the two microbatch halves.
+    assert s0.ffn_mx.values.data_ptr() != s1.ffn_mx.values.data_ptr()
+
+    # Verify PreparedDSAIndexer with fused MXFP8 reuses half_scratch.sparse_mqa.indexer.q_mx (zero leaked allocs).
+    from hyperflare_recipes.recipes.mistral5.wide_residual import MXFP8Activation
+
+    monkeypatch.setattr(MXFP8Activation, "as_mxfp8_rows", lambda self: SimpleNamespace(values=self.values))
+    monkeypatch.setattr(m5_attn, "weight_supports_fused_mxfp8", lambda *a, **kw: True)
+    monkeypatch.setattr(m5_attn, "uses_quantized_dense_activation", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        m5_attn,
+        "allocate_mxfp8_activation",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must reuse shared half q_mx without allocating")),
+    )
+    monkeypatch.setattr(m5_attn, "QuantizedProjection", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(m5_attn, "UnquantizedProjection", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(m5_attn, "PreparedSparseIndexer", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(m5_attn, "prepare_layer_norm_mxfp8", lambda *a, **kw: (object(), (1, 1, 1), {}))
+    monkeypatch.setattr(m5_attn, "prepare_triton", lambda *a, **kw: SimpleNamespace(compiled=object()))
+
+    dsa_cfg, idx_w, index_k_cache, _ = _dummy_dsa_indexer_parts(tokens=tokens // 2, hidden=dim)
+    idx_meta = m5_attn.SparseMQAMetadata.allocate(tokens // 2, 1, 8, "cpu", shared_page_table=True)
+    for tag, half_scratch in (("mb0", s0), ("mb1", s1)):
+        op = m5_attn.PreparedDSAIndexer(
+            idx_w,
+            dsa_cfg,
+            half_scratch.mixer_in,
+            half_scratch.sparse_mqa.indexer,
+            index_k_cache,
+            idx_meta,
+            mode="prefill",
+            session=SimpleNamespace(),
+            name=f"idx.{tag}",
+            workspace=ScratchArena("cpu"),
+        )
+        assert op._fuse_q_mxfp8 is True
+        assert op._q_mx is half_scratch.ffn_mx
+
+
+# ---------------------------------------------------------------------------
+# Round-3 Should-Fix #2 & Nit #1: Compact MoE validation & raw tensor workspace
+# ---------------------------------------------------------------------------
+
+
+def test_compact_moe_weights_validation_and_raw_workspace_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compact MoE weights validate contiguity/dtypes/shapes/w2_format and raw workspace guards contiguity."""
+    def _valid_compact(**overrides) -> Mistral5CompactMoEWeights:
+        base = dict(
+            w1_rp=torch.zeros((16, 2, 4, 4, 32, 4), dtype=torch.int32),
+            w1_csf_storage=torch.zeros((16,), dtype=torch.uint8),
+            w1_csf_codes_off=0,
+            w1_csf_pb_off=0,
+            w1_csf_off_off=0,
+            w1_csf_rec_off=0,
+            expert_n128_off=torch.zeros((17,), dtype=torch.int32),
+            expert_k_live=torch.zeros((16,), dtype=torch.int32),
+            expert_k_off=torch.zeros((17,), dtype=torch.int32),
+            w2_t=torch.zeros((2048, 48), dtype=torch.int32),
+            w2_s_row=torch.zeros((16, 256), dtype=torch.uint8),
+            alpha1=torch.ones((16,), dtype=torch.float32),
+            alpha2=torch.ones((16,), dtype=torch.float32),
+            experts=16,
+            latent_dim=256,
+            inter_local=128,
+            w2_format="e4m1",
+            weight_pack="mxfp4",
+            dead_frac=0.2,
+            total_n128=16,
+            total_k_live=2048,
+            w1_csf_pages=0,
+            w1_csf_prefixes=0,
+            w1_csf_code_bytes=0,
+        )
+        base.update(overrides)
+        return Mistral5CompactMoEWeights(**base)
+
+    # Valid e4m1 & e3m1 pass.
+    assert m5_routed._validate_compact_moe_weights(_valid_compact(), device=torch.device("cpu"), require_cuda=False) is None
+    assert (
+        m5_routed._validate_compact_moe_weights(
+            _valid_compact(w2_format="e3m1", w2_t=torch.zeros((2048, 40), dtype=torch.int32)),
+            device=torch.device("cpu"),
+            require_cuda=False,
+        )
+        is None
+    )
+    # Invalid format, wrong dtype, wrong shape, non-contiguous tensor all rejected.
+    assert m5_routed._validate_compact_moe_weights(
+        _valid_compact(w2_format="fp4"), device=torch.device("cpu"), require_cuda=False
+    ) is not None
+    assert m5_routed._validate_compact_moe_weights(
+        _valid_compact(w1_rp=torch.zeros((16, 2, 4, 4, 32, 4), dtype=torch.uint8)),
+        device=torch.device("cpu"),
+        require_cuda=False,
+    ) is not None
+    assert m5_routed._validate_compact_moe_weights(
+        _valid_compact(w2_t=torch.zeros((2048, 40), dtype=torch.int32)),
+        device=torch.device("cpu"),
+        require_cuda=False,
+    ) is not None
+    assert m5_routed._validate_compact_moe_weights(
+        _valid_compact(w2_s_row=torch.zeros((256, 16), dtype=torch.uint8).t()),
+        device=torch.device("cpu"),
+        require_cuda=False,
+    ) is not None
+
+    # PreparedMistral5CompactPrefillExperts raises ValueError on invalid compact weights.
+    lat = torch.zeros((4, 256), dtype=torch.bfloat16)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    wts = torch.ones((4, 2), dtype=torch.float32)
+    out = torch.zeros_like(lat)
+    with pytest.raises(ValueError, match="unsupported compact w2_format"):
+        m5_routed.PreparedMistral5CompactPrefillExperts(
+            lat, _valid_compact(w2_format="bad"), ids, wts, out, session=SimpleNamespace(), name="bad", workspace=None
+        )
+
+    # Nit #1: _finalize rejects non-contiguous raw tensor workspace and flattens 2D contiguous raw workspace cleanly.
+    finalizers: list = []
+    monkeypatch.setattr(m5_routed, "declare", lambda *a, **kw: None)
+    monkeypatch.setattr(m5_routed, "register_finalizer", lambda sess, fn, **kw: finalizers.append(fn))
+    monkeypatch.setattr(
+        m5_routed,
+        "compute_mistral5_sparse_prefill_scratch_layout",
+        lambda **kw: SimpleNamespace(work_bytes=64),
+    )
+
+    monkeypatch.setattr("b12x.preparation.types.require_prepared", lambda *a, **kw: object())
+
+    noncontig_ws = torch.zeros((16, 16), dtype=torch.uint8).t()
+    m5_routed.PreparedMistral5CompactPrefillExperts(
+        lat, _valid_compact(), ids, wts, out, session=SimpleNamespace(), name="nc", workspace=noncontig_ws
+    )
+    with pytest.raises(ValueError, match="raw tensor workspace must be contiguous"):
+        finalizers.pop()()
+
+    contig_2d_ws = torch.zeros((8, 16), dtype=torch.bfloat16)
+    op_2d = m5_routed.PreparedMistral5CompactPrefillExperts(
+        lat, _valid_compact(), ids, wts, out, session=SimpleNamespace(), name="c2d", workspace=contig_2d_ws
+    )
+    finalizers.pop()()
+    assert op_2d.work_scratch is not None
+    assert op_2d.work_scratch.shape == (64,)
+    assert op_2d.work_scratch.dtype == torch.uint8
+
+
+# ---------------------------------------------------------------------------
+# Round-3 Should-Fix #3 & #4: ContextShards.token_slots bounds & meta aliasing
+# ---------------------------------------------------------------------------
+
+
+def test_context_shards_token_slots_masks_out_of_range_page_columns() -> None:
+    """token_slots returns -1 instead of clamping onto the last valid page when local // PAGE_TOKENS >= width."""
+    shards = ContextShards.on(0, 2, torch.device("cpu"))
+    # Two logical pages (width=2 -> local tokens [0, 128) valid for rank 0, i.e., global groups 0, 2, 4, 6, 8, 10, 12, 14).
+    tables = torch.tensor([[3, 7]], dtype=torch.int32)
+    # pos=0 -> group 0 (owned, local=0, col=0 -> page 3 -> slot 192)
+    # pos=128 -> group 8 (owned, local=64, col=1 -> page 7 -> slot 448)
+    # pos=256 -> group 16 (owned, local=128, col=2 >= width=2 -> MUST be -1, NOT clamped to page 7!)
+    # pos=16 -> group 1 (peer-owned -> -1)
+    # pos=-1 -> inactive (-1)
+    positions = torch.tensor([0, 128, 256, 16, -1], dtype=torch.int64)
+    slots = shards.token_slots(positions, tables)
+    assert slots.tolist() == [3 * 64, 7 * 64, -1, -1, -1]
+
+    # Empty page table width=0 returns all -1 cleanly.
+    empty_tables = torch.empty((1, 0), dtype=torch.int32)
+    assert shards.token_slots(positions, empty_tables).tolist() == [-1, -1, -1, -1, -1]
+
+
+def test_is_inplace_merge_detects_meta_tensor_aliasing() -> None:
+    """_is_inplace_merge detects identical, disjoint, and partially overlapping slices on device='meta'."""
+    meta_buf = torch.empty((8, 2048), dtype=torch.int32, device="meta")
+    assert m5_dcp._is_inplace_merge(meta_buf[:4], meta_buf[:4]) is True
+    assert m5_dcp._is_inplace_merge(meta_buf[:4], meta_buf[4:8]) is False
+    with pytest.raises(ValueError, match="disjoint or the exact same slice"):
+        m5_dcp._is_inplace_merge(meta_buf[:4], meta_buf[2:6])

@@ -229,6 +229,65 @@ def _check_m5_inline_csf(
     return (first.storage, second.storage)
 
 
+def _validate_compact_moe_weights(
+    experts_obj: Mistral5CompactMoEWeights,
+    *,
+    device: torch.device,
+    require_cuda: bool,
+    expected_experts: int | None = None,
+    expected_latent_dim: int | None = None,
+) -> str | None:
+    """Validate ``Mistral5CompactMoEWeights`` layout, contiguity, dtypes, and format; return error string or None."""
+    experts = int(experts_obj.experts)
+    latent_dim = int(experts_obj.latent_dim)
+    inter_local = int(experts_obj.inter_local)
+    total_n128 = int(experts_obj.total_n128)
+    total_k_live = int(experts_obj.total_k_live)
+    w2_format = str(experts_obj.w2_format)
+    if w2_format not in ("e4m1", "e3m1"):
+        return f"unsupported compact w2_format {w2_format!r} (expected 'e4m1' or 'e3m1')"
+    if experts <= 0 or experts > 512:
+        return f"compact MoE requires 1 <= experts <= 512, got {experts}"
+    if expected_experts is not None and experts != expected_experts:
+        return f"compact MoE experts={experts} disagrees with expected {expected_experts}"
+    if latent_dim <= 0 or latent_dim % 128 != 0:
+        return f"compact MoE requires positive latent_dim divisible by 128, got {latent_dim}"
+    if expected_latent_dim is not None and latent_dim != expected_latent_dim:
+        return f"compact MoE latent_dim={latent_dim} disagrees with expected {expected_latent_dim}"
+    if inter_local <= 0 or inter_local > 4096 or inter_local % 128 != 0:
+        return f"unsupported inter_local={inter_local} (requires 1..4096 and %128==0)"
+    if total_n128 < 0 or total_k_live < 0:
+        return f"compact MoE requires non-negative total_n128/total_k_live, got {total_n128}/{total_k_live}"
+    expected_row_u32s = (latent_dim // 128) * (24 if w2_format == "e4m1" else 20)
+    tensor_specs: tuple[tuple[str, object, torch.dtype, tuple[int, ...] | None, int | None], ...] = (
+        ("w1_rp", experts_obj.w1_rp, torch.int32, (total_n128, latent_dim // 128, 4, 4, 32, 4), 6),
+        ("w1_csf_storage", experts_obj.w1_csf_storage, torch.uint8, None, 1),
+        ("expert_n128_off", experts_obj.expert_n128_off, torch.int32, (experts + 1,), 1),
+        ("expert_k_live", experts_obj.expert_k_live, torch.int32, (experts,), 1),
+        ("expert_k_off", experts_obj.expert_k_off, torch.int32, (experts + 1,), 1),
+        ("w2_t", experts_obj.w2_t, torch.int32, (total_k_live, expected_row_u32s), 2),
+        ("w2_s_row", experts_obj.w2_s_row, torch.uint8, (experts, latent_dim), 2),
+        ("alpha1", experts_obj.alpha1, torch.float32, (experts,), 1),
+        ("alpha2", experts_obj.alpha2, torch.float32, (experts,), 1),
+    )
+    for field_name, tensor, exp_dtype, exp_shape, exp_ndim in tensor_specs:
+        if not isinstance(tensor, torch.Tensor):
+            return f"compact MoE {field_name} must be a torch.Tensor"
+        if require_cuda and not tensor.is_cuda:
+            return f"compact MoE {field_name} must be a CUDA tensor"
+        if tensor.device != device:
+            return f"compact MoE {field_name} device {tensor.device} disagrees with {device}"
+        if not tensor.is_contiguous():
+            return f"compact MoE {field_name} must be contiguous"
+        if tensor.dtype != exp_dtype:
+            return f"compact MoE {field_name} dtype {tensor.dtype} disagrees with expected {exp_dtype}"
+        if exp_ndim is not None and tensor.ndim != exp_ndim:
+            return f"compact MoE {field_name} ndim {tensor.ndim} disagrees with expected {exp_ndim}"
+        if exp_shape is not None and tuple(tensor.shape) != exp_shape:
+            return f"compact MoE {field_name} shape {tuple(tensor.shape)} disagrees with expected {exp_shape}"
+    return None
+
+
 def inspect_mistral5_routed_local(
     ffn_weights,
     moe_config,
@@ -303,26 +362,15 @@ def inspect_mistral5_routed_local(
 
     if isinstance(experts_obj, Mistral5CompactMoEWeights):
         if (
-            int(experts_obj.experts) != experts_n
-            or experts_n > 512
-            or int(experts_obj.latent_dim) != latent_dim
-            or int(experts_obj.inter_local) <= 0
-            or int(experts_obj.inter_local) > 4096
-            or int(experts_obj.inter_local) % 128 != 0
+            _validate_compact_moe_weights(
+                experts_obj,
+                device=dev,
+                require_cuda=True,
+                expected_experts=experts_n,
+                expected_latent_dim=latent_dim,
+            )
+            is not None
         ):
-            return None
-        compact_tensors = (
-            experts_obj.w1_rp,
-            experts_obj.w1_csf_storage,
-            experts_obj.expert_n128_off,
-            experts_obj.expert_k_live,
-            experts_obj.expert_k_off,
-            experts_obj.w2_t,
-            experts_obj.w2_s_row,
-            experts_obj.alpha1,
-            experts_obj.alpha2,
-        )
-        if not all(isinstance(t, torch.Tensor) and t.is_cuda and t.device == dev for t in compact_tensors):
             return None
         top_k = int(moe_config.num_experts_per_tok)
         if top_k <= 0 or top_k > experts_n:
@@ -942,10 +990,14 @@ class PreparedMistral5CompactPrefillExperts:
             raise ValueError("PreparedMistral5CompactPrefillExperts requires contiguous 2D int32 topk_ids")
         if topk_weights.shape != topk_ids.shape or topk_weights.dtype != torch.float32 or not topk_weights.is_contiguous():
             raise ValueError("PreparedMistral5CompactPrefillExperts requires matching contiguous FP32 topk_weights")
-        if int(weights.experts) <= 0 or int(weights.experts) > 512:
-            raise ValueError(f"PreparedMistral5CompactPrefillExperts requires 1 <= experts <= 512, got {weights.experts}")
-        if int(weights.inter_local) <= 0 or int(weights.inter_local) > 4096 or int(weights.inter_local) % 128 != 0:
-            raise ValueError(f"Unsupported inter_local={weights.inter_local} (requires <=4096 and %128==0)")
+        compact_err = _validate_compact_moe_weights(
+            weights,
+            device=latent_in.device,
+            require_cuda=latent_in.is_cuda,
+            expected_latent_dim=int(latent_in.shape[1]),
+        )
+        if compact_err is not None:
+            raise ValueError(f"PreparedMistral5CompactPrefillExperts: {compact_err}")
         self.device = latent_in.device
         self.reserve_sms = resolved_reserve_sms
         self.tokens = int(latent_in.shape[0])
@@ -1071,8 +1123,13 @@ class PreparedMistral5CompactPrefillExperts:
             specs = self.plan.scratch_specs()
             if specs and isinstance(workspace, ScratchArena):
                 self.work_scratch = planned_scratch(specs, workspace)
-            elif isinstance(workspace, torch.Tensor) and workspace.numel() * workspace.element_size() >= self.layout.work_bytes:
-                self.work_scratch = workspace.view(torch.uint8)[: self.layout.work_bytes]
+            elif isinstance(workspace, torch.Tensor):
+                if not workspace.is_contiguous():
+                    raise ValueError("PreparedMistral5CompactPrefillExperts raw tensor workspace must be contiguous")
+                if workspace.numel() * workspace.element_size() >= self.layout.work_bytes:
+                    self.work_scratch = workspace.view(torch.uint8).reshape(-1)[: self.layout.work_bytes]
+                else:
+                    self.work_scratch = torch.empty((self.layout.work_bytes,), dtype=torch.uint8, device=self.device)
             else:
                 self.work_scratch = torch.empty((self.layout.work_bytes,), dtype=torch.uint8, device=self.device)
 

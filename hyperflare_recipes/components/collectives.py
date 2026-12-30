@@ -14,7 +14,7 @@ output its consumers read.
 
 import contextlib
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import inspect
 import itertools
 from math import prod
@@ -1061,6 +1061,8 @@ def _run_sm_p2p_all_gather(runtime, source: torch.Tensor, *, out: torch.Tensor, 
 
 def _exec_sm_p2p_all_gather(owner, source: torch.Tensor, output: torch.Tensor, *, gate=None) -> None:
     """Invoke a prepared SM-P2P PCIe all-gather, entering capture() when recording outside one."""
+    if getattr(owner, "gated", False) and gate is None:
+        raise ValueError("gated SM-P2P all-gather requires a gate tensor")
     _run_sm_p2p_all_gather(owner.runtime, source, out=output, plan=owner.plan, gate=gate)
 
 
@@ -2785,9 +2787,17 @@ class PreparedAllGather:
                 runtime=runtime,
             )
             one_gate = torch.ones((1,), dtype=torch.int32, device=source.device) if self.gated else None
+            self._one_gate = one_gate
             prep_kw = {"inp": source, "out": output} if one_gate is None else {"inp": source, "out": output, "gate": one_gate}
+
+            def _prepare_sm_p2p(state, kw=prep_kw, gate_owner=one_gate):
+                call = pcie.owner_prepared_call(state, **kw)
+                if gate_owner is not None and isinstance(call, PreparedCall) and gate_owner not in call.owners:
+                    return replace(call, owners=(*call.owners, gate_owner))
+                return call
+
             declare(session, (self.plan.request(name=name,
-                prepare_call=lambda state, kw=prep_kw: pcie.owner_prepared_call(state, **kw),
+                prepare_call=_prepare_sm_p2p,
                 collective=pcie.owner_collective(runtime, key=name)),), coordinator=coordinator)
             self.handle = next(_HANDLES)
             _OWNERS[self.handle] = self
@@ -2876,6 +2886,8 @@ class PreparedAllGather:
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         if self.single:
             output.copy_(source)
+        elif self.sm_p2p and self.gated and gate is None:
+            raise ValueError("gated SM-P2P all-gather requires a gate tensor")
         elif self.gated and gate is not None:
             _all_gather_gated(source, gate, output, [*self.dependencies, *dependencies], self.handle)
         else:
@@ -2891,6 +2903,8 @@ class PreparedAllGather:
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         if self.single:
             output.copy_(source)
+        elif self.sm_p2p and self.gated and gate is None:
+            raise ValueError("gated SM-P2P all-gather requires a gate tensor")
         else:
             _gather_columns(source, output, self.handle, gate=gate if self.gated else None)
         return output

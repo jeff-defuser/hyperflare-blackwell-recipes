@@ -178,13 +178,31 @@ def test_prepared_all_gather_routes_sm_p2p_through_b12x_preparation(monkeypatch)
     assert len(calls) == 1
     assert calls[0] == (source, output, op.plan, None)
 
-    # Gated-capable SM-P2P runtimes (accepting `gate=`) prepare and forward device gates.
+    # Gated-capable SM-P2P runtimes (accepting `gate=`) prepare and forward device gates,
+    # explicitly retain the priming gate, and fail closed when invoked with gate=None.
     gated_op = PreparedAllGather(
         source, output, runtime=rt, session=object(), coordinator=None, name="ag.sm.gated", has_gate=True
     )
     assert gated_op.sm_p2p is True
     assert gated_op.gated is True
     assert gated_op.plan.query.call.get("has_gate") is True
+    assert gated_op._one_gate is not None
+    # Verify prepare_call retains _one_gate inside PreparedCall.owners.
+    from b12x.comm import pcie as _pcie
+
+    monkeypatch.setattr(
+        _pcie,
+        "owner_prepared_call",
+        lambda state, **kw: col_mod.PreparedCall(run=lambda: None, output=kw["out"], owners=(rt,)),
+    )
+    primed = declared[-1].prepare_call(object())
+    assert gated_op._one_gate in primed.owners
+
+    with pytest.raises(ValueError, match="gated SM-P2P all-gather requires a gate tensor"):
+        gated_op(source, output)
+    with pytest.raises(ValueError, match="gated SM-P2P all-gather requires a gate tensor"):
+        gated_op.run_eager(source, output)
+
     gate = torch.ones((1,), dtype=torch.int32)
     res_gated = gated_op.run_eager(source, output, gate=gate)
     assert res_gated is output

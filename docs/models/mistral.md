@@ -312,10 +312,6 @@
   (`--tp N1,N2,...`) annotates Mistral 5 text, MTP, and Pixtral vision weight
   partitions for cross-deployment deduplication; isolated `origin/main` unified
   export and SM120/SM103/TP4 live serving qualification remain pending (tracked
-  in [`docs/TODO.txt`](../TODO.txt)). Unified multi-TP export
-  (`--tp N1,N2,...`) annotates Mistral 5 text, MTP, and Pixtral vision weight
-  partitions for cross-deployment deduplication; isolated `origin/main` unified
-  export and SM120/SM103/TP4 live serving qualification remain pending (tracked
   in [`docs/TODO.txt`](../TODO.txt)).
 
 ## LocalSpark MTP

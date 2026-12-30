@@ -1132,8 +1132,19 @@ class Mistral5Parameters(RecipeParameters):
                     context.checkpoint, context.world_size, self.speculation, device_bytes=compressed_device
                 )
                 weights_bytes += native_base - csf_base
-            # Single conservative delta relative to native uncompressed MXFP4 routed experts,
-            # validated against measured SM120 exports (Flash-422B 15.77% mean dead; Nano-95B 2.09% mean dead).
+            # Single conservative delta relative to native uncompressed MXFP4 routed experts.
+            # Derivation invariant (coupled to b12x.decode._mistral5_compact.W2_COMPACT_AUTO_DEAD_THRESHOLD = 0.10):
+            #   - `pack_mistral5_compact_moe` prunes statically dead W2 columns from jagged W1 + W2_T,
+            #     encodes W1 scales with 1-bit CSF (~-6.5% vs uncompressed UE8M0), and packs live W2_T
+            #     as 6-bit bit-exact E4M1 (24 u32 / 128 cols) or 5-bit lossy E3M1 (20 u32 / 128 cols),
+            #     choosing E3M1 in `auto` mode only when dead_frac < 0.10 and every row fits E3M1 range.
+            #   - Flash-422B (37 MoE layers, 15.77% mean dead, 13/36 backbone layers >= 0.10 dead):
+            #     native routed = 221.61 GB; measured SM120 TP4 auto export = ~203.3 GB (-18.3 GB);
+            #     budgeted conservatively (-11.4 GB auto, -13.3 GB e3m1, +4.5 GB e4m1) to leave margin.
+            #   - Nano-95B (29 MoE layers, 2.09% mean dead, all layers < 0.10 dead):
+            #     native routed = 49.63 GB; measured SM120 TP1 auto export = +2.78 GB vs native;
+            #     budgeted conservatively (+2.85 GB auto/e3m1, +8.90 GB e4m1).
+            #   Update these constants if W2_COMPACT_AUTO_DEAD_THRESHOLD or W2_T packing width changes.
             if prequantized_mxfp8:
                 # Pruned checkpoints already omit dead neurons; only the 5-bit/6-bit W2 delta applies.
                 delta_vs_native = 15_000_000_000 if self.moe_w2_compact == "e4m1" else 0

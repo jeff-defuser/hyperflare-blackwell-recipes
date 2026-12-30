@@ -125,12 +125,16 @@ class ContextShards:
             cycle = torch.div(group, self.world, rounding_mode="trunc")
             local = cycle * GROUP_TOKENS + (safe - group * GROUP_TOKENS)
             owned = (positions >= 0) & ((group % self.world) == self.owner)
-        column = torch.div(local, PAGE_TOKENS, rounding_mode="trunc").clamp(0, tables.shape[-1] - 1)
+        if tables.shape[-1] == 0:
+            return torch.full_like(positions, -1, dtype=torch.long)
+        col_raw = torch.div(local, PAGE_TOKENS, rounding_mode="trunc")
+        in_range = (col_raw >= 0) & (col_raw < tables.shape[-1])
+        column = col_raw.clamp(0, tables.shape[-1] - 1)
         if tables.ndim == 2 and tables.shape[0] == 1 and positions.ndim == 1:
             page = tables[0].index_select(0, column.long()).long()
         else:
             page = tables.gather(-1, column[..., None].long()).squeeze(-1).long()
-        live = owned & (page >= 0)
+        live = owned & in_range & (page >= 0)
         return torch.where(live, page * PAGE_TOKENS + (local % PAGE_TOKENS), -1)
 
     def local_tokens(self, lengths: torch.Tensor) -> torch.Tensor:
@@ -625,6 +629,8 @@ def _is_inplace_merge(own_indices: torch.Tensor, out_indices: torch.Tensor) -> b
             own_end = own_ptr + int(own_storage.nbytes())
             out_end = out_ptr + int(out_storage.nbytes())
             same_storage = own_ptr < out_end and out_ptr < own_end
+        else:
+            same_storage = own_storage._cdata == out_storage._cdata
     if not same_storage:
         return False
     if (

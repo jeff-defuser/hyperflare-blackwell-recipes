@@ -671,6 +671,8 @@ class DecoderScratch:
         include_bf16_gdp_gated: bool,
         allocate_w2_mx: bool,
         allocate_intermediate: bool | None,
+        include_mxfp8_indexer_q: bool = False,
+        include_bf16_indexer_q: bool = True,
     ) -> tuple[DecoderScratch, DecoderScratch] | None:
         """Carve two strictly disjoint ``tokens // 2`` scratches inside ``self`` with 0 extra VRAM."""
         tokens = int(self.embed_out.shape[0])
@@ -680,6 +682,11 @@ class DecoderScratch:
         dim = config.dim
         device = self.embed_out.device
 
+        probe_idx_mx = (
+            self.ffn_mx.slice_rows(0, half)
+            if (include_mxfp8_indexer_q and self.ffn_mx is not None)
+            else None
+        )
         probe = _OverlaySlabPool(None)
         GDPScratch.allocate(
             half, dim, config.gdp, device, world_size=world_size, buffers=probe,
@@ -690,6 +697,9 @@ class DecoderScratch:
             half, config, device, world_size=world_size, has_indexer=True,
             context_parallel=False, remote=False, buffers=probe,
             dedicated_selected_positions=False,
+            include_mxfp8_indexer_q=include_mxfp8_indexer_q,
+            include_bf16_indexer_q=include_bf16_indexer_q,
+            indexer_q_mx=probe_idx_mx,
         )
         probe.reset(0)
         UngatedMLPScratch.allocate(
@@ -704,15 +714,21 @@ class DecoderScratch:
         for idx, (s, e) in enumerate(((0, half), (half, tokens))):
             slab_i = self.overlay_slab[idx * half_slab_bytes : (idx + 1) * half_slab_bytes]
             pool_i = _OverlaySlabPool(slab_i)
+            ffn_mx_i = None if self.ffn_mx is None else self.ffn_mx.slice_rows(s, e)
             gdp_i = GDPScratch.allocate(
                 half, dim, config.gdp, device, world_size=world_size, buffers=pool_i,
                 include_mxfp8_gated=include_mxfp8_gdp_gated, include_bf16_gated=include_bf16_gdp_gated,
             )
             pool_i.reset(0)
+            # Each microbatch's Sparse MQA completes strictly before mixer_write_ffn_read
+            # writes ffn_mx_i, so aliasing indexer_q_mx onto ffn_mx_i matches DecoderScratch.allocate.
             mqa_i = SparseMQAScratch.allocate(
                 half, config, device, world_size=world_size, has_indexer=True,
                 context_parallel=False, remote=False, buffers=pool_i,
                 dedicated_selected_positions=False,
+                include_mxfp8_indexer_q=include_mxfp8_indexer_q,
+                include_bf16_indexer_q=include_bf16_indexer_q,
+                indexer_q_mx=ffn_mx_i if include_mxfp8_indexer_q else None,
             )
             pool_i.reset(0)
             dense_i = UngatedMLPScratch.allocate(
@@ -727,7 +743,7 @@ class DecoderScratch:
                     mixer_mx=None if self.mixer_mx is None else self.mixer_mx.slice_rows(s, e),
                     shortcut_in=self.shortcut_in[s:e],
                     ffn_in=self.ffn_in[s:e],
-                    ffn_mx=None if self.ffn_mx is None else self.ffn_mx.slice_rows(s, e),
+                    ffn_mx=ffn_mx_i,
                     final_hidden=self.final_hidden[s:e],
                     selected_hidden=self.final_hidden[s:e],
                     local_logits=None,
@@ -1357,6 +1373,7 @@ class PreparedMistral5Decoder:
             and (self.tokens % 256 == 0)
             and all_moe_k_sharded
         ):
+            idx_scratch = self.scratch.sparse_mqa.indexer
             dual_halves = self.scratch.split_two_halves(
                 config,
                 world_size=self.world_size,
@@ -1364,6 +1381,8 @@ class PreparedMistral5Decoder:
                 include_bf16_gdp_gated=(self.scratch.gdp.gated is not None),
                 allocate_w2_mx=(self.scratch.dense_ffn.w2_mx is not None),
                 allocate_intermediate=(self.scratch.dense_ffn.intermediate is not None),
+                include_mxfp8_indexer_q=(idx_scratch is not None and idx_scratch.q_mx is not None),
+                include_bf16_indexer_q=(idx_scratch is None or idx_scratch.q_normed is not None),
             )
 
         self._dual_mb: _DualMicrobatchPrefill | None = None
@@ -2118,6 +2137,13 @@ class PreparedMistral5Decoder:
                                                 moe_layer.experts.plan,
                                                 reserve_sms=_collective_reserve_sms(rt),
                                             )
+                                    elif persistent_gdp is not None:
+                                        gdp_sms = _collective_reserve_sms(runtime) if self.world_size > 1 else 0
+                                        moe_workspace.register_parallel(
+                                            persistent_gdp.plan,
+                                            moe_layer.experts.plan,
+                                            reserve_sms=gdp_sms,
+                                        )
                                     elif mixer.all_reduce is not None and not mixer.all_reduce.single:
                                         moe_workspace.register_parallel(
                                             mixer.all_reduce.plan,
