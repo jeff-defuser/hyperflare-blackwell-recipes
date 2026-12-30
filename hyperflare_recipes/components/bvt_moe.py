@@ -11,6 +11,7 @@ environment-variable toggles.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import gc
 import hashlib
@@ -23,6 +24,7 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
+from hyperflare_recipes.components.tiered_moe import layer_transient_scope
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -61,6 +63,39 @@ _TOP_LEVEL_META_KEYS = (
     "hidden_in",
     "intermediate",
 )
+
+
+def _resolve_contained_path(root: Path, rel_path: str, *, label: str) -> Path:
+    """Resolve a manifest-declared relative path and verify it stays inside ``root``."""
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ValueError(f"Invalid empty {label} path in BVT checkpoint {root}")
+    candidate_rel = Path(rel_path)
+    if candidate_rel.is_absolute():
+        raise ValueError(
+            f"BVT {label} path {rel_path!r} must be relative to checkpoint directory {root}"
+        )
+    resolved_root = root.resolve()
+    resolved_path = (resolved_root / candidate_rel).resolve()
+    if resolved_path == resolved_root or not resolved_path.is_relative_to(resolved_root):
+        raise ValueError(
+            f"BVT {label} path {rel_path!r} escapes checkpoint directory {root}"
+        )
+    return resolved_path
+
+
+def _parse_int(value: Any, *, field: str, context: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError(f"Invalid integer for {field}={value!r} in {context}")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid integer for {field}={value!r} in {context}") from exc
+
+
+def _cuda_device_context(device: torch.device):
+    if device.type == "cuda" and torch.cuda.is_available():
+        return torch.cuda.device(device)
+    return contextlib.nullcontext()
 
 
 @dataclass(frozen=True)
@@ -112,6 +147,14 @@ class BvtCheckpointSource:
                 "(online TP re-sharding is not enabled for standalone BVT checkpoints)"
             )
 
+    def shard_path(self, entry: BvtLayerShardEntry) -> Path:
+        """Return resolved shard path after enforcing checkpoint-directory confinement."""
+        return _resolve_contained_path(
+            self.root_dir,
+            entry.file,
+            label=f"shard (layer={entry.layer}, rank={entry.rank})",
+        )
+
     def require_shard(self, layer: int, rank: int) -> BvtLayerShardEntry:
         """Return validated shard entry or raise ``FileNotFoundError`` (zero silent fallback)."""
         key = (int(layer), int(rank))
@@ -121,7 +164,7 @@ class BvtCheckpointSource:
                 f"BVT checkpoint {self.root_dir} declares quant_method=bvt but is missing "
                 f"routed MoE shard for layer={key[0]}, rank={key[1]} in bvt_manifest.json"
             )
-        shard_path = self.root_dir / entry.file
+        shard_path = self.shard_path(entry)
         if not shard_path.is_file():
             raise FileNotFoundError(
                 f"BVT checkpoint {self.root_dir} is missing safetensors file {shard_path} "
@@ -153,12 +196,22 @@ def detect_bvt_checkpoint(
     if not cfg_path.is_file():
         return None
     raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_cfg, dict):
+        return None
     qcfg = raw_cfg.get("quantization_config")
     if not isinstance(qcfg, dict) or qcfg.get("quant_method") != "bvt":
         return None
 
-    manifest_name = str(qcfg.get("bvt_manifest") or "bvt_manifest.json")
-    manifest_path = root / manifest_name
+    raw_manifest_name = qcfg.get("bvt_manifest")
+    if raw_manifest_name is None:
+        manifest_name = "bvt_manifest.json"
+    elif isinstance(raw_manifest_name, str) and raw_manifest_name.strip():
+        manifest_name = raw_manifest_name
+    else:
+        raise ValueError(
+            f"Invalid bvt_manifest={raw_manifest_name!r} in {cfg_path}"
+        )
+    manifest_path = _resolve_contained_path(root, manifest_name, label="manifest")
     if not manifest_path.is_file():
         raise FileNotFoundError(
             f"Checkpoint {root} declares quantization_config.quant_method=bvt "
@@ -167,6 +220,10 @@ def detect_bvt_checkpoint(
 
     manifest_bytes = manifest_path.read_bytes()
     manifest = json.loads(manifest_bytes.decode("utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(
+            f"Invalid BVT manifest in {manifest_path}: expected JSON object"
+        )
     codec_contract = str(
         manifest.get("codec_contract") or qcfg.get("codec_contract") or ""
     ).strip()
@@ -180,7 +237,13 @@ def detect_bvt_checkpoint(
         )
     resolved_contract = codec_contract or "bvt_pair_e4m3_v1"
 
-    tp_degree = int(manifest.get("tp_degree") or qcfg.get("tp_degree") or 0)
+    if "tp_degree" in manifest and manifest["tp_degree"] is not None:
+        raw_tp_degree = manifest["tp_degree"]
+    elif "tp_degree" in qcfg and qcfg["tp_degree"] is not None:
+        raw_tp_degree = qcfg["tp_degree"]
+    else:
+        raw_tp_degree = 0
+    tp_degree = _parse_int(raw_tp_degree, field="tp_degree", context=str(manifest_path))
     if tp_degree <= 0:
         raise ValueError(f"Invalid tp_degree={tp_degree} in {manifest_path}")
 
@@ -191,27 +254,63 @@ def detect_bvt_checkpoint(
     shards: dict[tuple[int, int], BvtLayerShardEntry] = {}
     layers_set: set[int] = set()
     ranks_set: set[int] = set()
-    for item in raw_shards:
-        li = int(item["layer"])
-        rk = int(item["rank"])
+    for idx, item in enumerate(raw_shards):
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"Malformed shard entry at index {idx} in {manifest_path}: expected object"
+            )
+        missing_fields = [f for f in ("layer", "rank", "file") if f not in item]
+        if missing_fields:
+            raise ValueError(
+                f"Malformed shard entry at index {idx} in {manifest_path}: "
+                f"missing required fields {missing_fields}"
+            )
+        li = _parse_int(item["layer"], field=f"shards[{idx}].layer", context=str(manifest_path))
+        rk = _parse_int(item["rank"], field=f"shards[{idx}].rank", context=str(manifest_path))
         key = (li, rk)
         if key in shards:
             raise ValueError(
                 f"Duplicate shard entry for layer={li}, rank={rk} in {manifest_path}"
             )
-        km = dict(item.get("key_mapping") or {})
+        raw_file = item["file"]
+        if not isinstance(raw_file, str) or not raw_file.strip():
+            raise ValueError(
+                f"Malformed shard entry (layer={li}, rank={rk}) in {manifest_path}: "
+                f"invalid file={raw_file!r}"
+            )
+        _resolve_contained_path(root, raw_file, label=f"shard (layer={li}, rank={rk})")
+        raw_km = item.get("key_mapping")
+        if raw_km is None:
+            km: dict[str, str] = {}
+        elif isinstance(raw_km, dict):
+            km = dict(raw_km)
+        else:
+            raise ValueError(
+                f"Malformed shard entry (layer={li}, rank={rk}) in {manifest_path}: "
+                "key_mapping must be an object"
+            )
         missing_keys = [k for k in _REQUIRED_SHARD_TENSORS if k not in km]
         if missing_keys:
             raise ValueError(
                 f"Shard (layer={li}, rank={rk}) in {manifest_path} is missing required "
                 f"key_mapping entries: {missing_keys}"
             )
+        raw_meta = item.get("meta")
+        if raw_meta is None:
+            shard_meta: dict[str, Any] = {}
+        elif isinstance(raw_meta, dict):
+            shard_meta = dict(raw_meta)
+        else:
+            raise ValueError(
+                f"Malformed shard entry (layer={li}, rank={rk}) in {manifest_path}: "
+                "meta must be an object"
+            )
         entry = BvtLayerShardEntry(
             layer=li,
             rank=rk,
-            file=str(item["file"]),
+            file=raw_file,
             key_mapping=km,
-            meta=dict(item.get("meta") or {}),
+            meta=shard_meta,
         )
         shards[key] = entry
         layers_set.add(li)
@@ -219,6 +318,26 @@ def detect_bvt_checkpoint(
 
     layers = tuple(sorted(layers_set))
     ranks = tuple(sorted(ranks_set))
+    raw_declared_layers = manifest.get("layers")
+    if raw_declared_layers is not None:
+        if not isinstance(raw_declared_layers, list):
+            raise ValueError(
+                f"Invalid manifest 'layers' field in {manifest_path}: expected list of integers"
+            )
+        declared_layers_list = [
+            _parse_int(li, field=f"layers[{idx}]", context=str(manifest_path))
+            for idx, li in enumerate(raw_declared_layers)
+        ]
+        declared_layers = tuple(sorted(set(declared_layers_list)))
+        if len(declared_layers) != len(declared_layers_list):
+            raise ValueError(
+                f"Duplicate entries in manifest 'layers'={declared_layers_list} in {manifest_path}"
+            )
+        if declared_layers != layers:
+            raise ValueError(
+                f"Manifest 'layers'={declared_layers} does not match shard layers={layers} "
+                f"in {manifest_path}"
+            )
     if ranks != tuple(range(tp_degree)):
         raise ValueError(
             f"Incomplete rank set {ranks} for tp_degree={tp_degree} in {manifest_path}"
@@ -290,15 +409,19 @@ def estimate_bvt_rank_bytes(source: BvtCheckpointSource, *, rank: int = 0) -> in
                 lut_bytes = lut_entries * 2 * num_luts
             total += int(ledger["total_resident_bytes"]) + lut_bytes
         else:
-            total += (source.root_dir / entry.file).stat().st_size
+            total += source.shard_path(entry).stat().st_size
     return total
 
 
 def _drop_page_cache(path: Path) -> None:
+    posix_fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if posix_fadvise is None or dontneed is None:
+        return
     try:
         fd = os.open(str(path), os.O_RDONLY)
         try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            posix_fadvise(fd, 0, 0, dontneed)
         finally:
             os.close(fd)
     except OSError:
@@ -325,7 +448,7 @@ def load_bvt_pair8k_layer(
 
     source.require_tp_degree(world_size)
     entry = source.require_shard(layer, tp_rank)
-    shard_path = source.root_dir / entry.file
+    shard_path = source.shard_path(entry)
 
     cpu_tensors: dict[str, torch.Tensor] = {}
     with safe_open(str(shard_path), framework="pt", device="cpu") as fh:
@@ -334,11 +457,14 @@ def load_bvt_pair8k_layer(
 
     raw_meta = source.resolve_shard_meta(entry)
     w2_h512_fused = bool(raw_meta.get("w2_output_h512_fused", False))
-    activation = str(raw_meta.get("activation", "silu")).strip().lower()
+    raw_activation = raw_meta.get("activation")
+    activation = str("silu" if raw_activation is None else raw_activation).strip().lower()
+    raw_num_experts = raw_meta.get("num_experts")
+    resolved_num_experts = num_experts if raw_num_experts is None else raw_num_experts
     meta_str = {
         "codec_contract": source.codec_contract,
         "activation": activation,
-        "num_experts": str(raw_meta.get("num_experts", num_experts)),
+        "num_experts": str(resolved_num_experts),
         "apply_h128_in": "1" if raw_meta.get("apply_h128_in", True) else "0",
         "apply_h128_mid": "1" if raw_meta.get("apply_h128_mid", True) else "0",
         "w2_output_h512_fused": "1" if w2_h512_fused else "0",
@@ -350,59 +476,62 @@ def load_bvt_pair8k_layer(
         meta_str["lut"] = json.dumps(raw_meta["lut"], sort_keys=True)
     elif "sign_xor_mode" in raw_meta:
         meta_str["sign_xor_mode"] = str(raw_meta["sign_xor_mode"])
-    clamp_val = float(raw_meta.get("clamp_scale", default_swiglu_limit))
+    raw_clamp = raw_meta.get("clamp_scale")
+    clamp_val = float(default_swiglu_limit if raw_clamp is None else raw_clamp)
 
-    runtime = Bvt33Pair8kNativeTPMoE(
-        cpu_tensors,
-        meta_str,
-        layer=int(layer),
-        tp_rank=int(tp_rank),
-        world_size=int(world_size),
-        device=device,
-        topk=int(top_k),
-        hidden=int(hidden_size),
-        intermediate=int(local_intermediate_size),
-        activation=activation,
-        swiglu_limit=clamp_val,
-    )
-    runtime.sidecar_manifest_sha256 = source.manifest_sha256
-    del cpu_tensors
-
-    # Persist all runtime tensors into CoreStorage immediately and release transient allocations.
-    for attr in runtime.persistent_tensors:
-        old_t = getattr(runtime, attr, None)
-        if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
-            pt = persistent_copy(old_t)
-            record_numeric_tensor(pt)
-            setattr(runtime, attr, pt)
-            del old_t
-    torch.cuda.empty_cache()
-
-    prepared = prepare_trellismx_bvt32_experts(
-        runtime,
-        meta_str,
-        top_k=int(top_k),
-        global_intermediate_size=int(global_intermediate_size),
-    )
-
-    impl = prepared._impl
-    rep = getattr(impl, "representation", None)
-    if rep is not None:
-        val = rep.value
-        unit_p = persistent_copy(val.w13_global_scale)
-        record_numeric_tensor(unit_p)
-        val = dataclasses.replace(val, w13_global_scale=unit_p, w2_global_scale=unit_p)
-        rep = dataclasses.replace(rep, value=val)
-        impl = dataclasses.replace(
-            impl,
-            a1_gscale=unit_p,
-            a2_gscale=unit_p,
-            w1_alphas=unit_p,
-            w2_alphas=unit_p,
-            representation=rep,
+    with _cuda_device_context(device), layer_transient_scope():
+        runtime = Bvt33Pair8kNativeTPMoE(
+            cpu_tensors,
+            meta_str,
+            layer=int(layer),
+            tp_rank=int(tp_rank),
+            world_size=int(world_size),
+            device=device,
+            topk=int(top_k),
+            hidden=int(hidden_size),
+            intermediate=int(local_intermediate_size),
+            activation=activation,
+            swiglu_limit=clamp_val,
         )
-        prepared = dataclasses.replace(prepared, _impl=impl)
+        runtime.sidecar_manifest_sha256 = source.manifest_sha256
+        del cpu_tensors
+
+        # Persist all runtime tensors into CoreStorage immediately and release transient allocations.
+        for attr in runtime.persistent_tensors:
+            old_t = getattr(runtime, attr, None)
+            if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
+                pt = persistent_copy(old_t)
+                record_numeric_tensor(pt)
+                setattr(runtime, attr, pt)
+                del old_t
+        if device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        prepared = prepare_trellismx_bvt32_experts(
+            runtime,
+            meta_str,
+            top_k=int(top_k),
+            global_intermediate_size=int(global_intermediate_size),
+        )
+
+        impl = prepared._impl
+        rep = getattr(impl, "representation", None)
+        if rep is not None:
+            val = rep.value
+            unit_p = persistent_copy(val.w13_global_scale)
+            record_numeric_tensor(unit_p)
+            val = dataclasses.replace(val, w13_global_scale=unit_p, w2_global_scale=unit_p)
+            rep = dataclasses.replace(rep, value=val)
+            impl = dataclasses.replace(
+                impl,
+                a1_gscale=unit_p,
+                a2_gscale=unit_p,
+                w1_alphas=unit_p,
+                w2_alphas=unit_p,
+                representation=rep,
+            )
+            prepared = dataclasses.replace(prepared, _impl=impl)
+        gc.collect()
 
     _drop_page_cache(shard_path)
-    gc.collect()
     return prepared
