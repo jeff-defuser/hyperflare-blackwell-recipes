@@ -1033,10 +1033,16 @@ def _runtime_in_capture_context(runtime) -> bool:
     return False
 
 
-def _run_sm_p2p_all_gather(runtime, source: torch.Tensor, *, out: torch.Tensor, plan=None) -> None:
+def _run_sm_p2p_all_gather(runtime, source: torch.Tensor, *, out: torch.Tensor, plan=None, gate=None) -> None:
     """Invoke an SM-P2P PCIe all-gather, entering refcounted capture() when recording outside one."""
     capture = getattr(runtime, "capture", None)
-    call_kwargs = {"out": out} if plan is None else {"out": out, "plan": plan}
+    call_kwargs = {"out": out}
+    if plan is not None:
+        call_kwargs["plan"] = plan
+    if gate is not None:
+        if not _accepts_keyword(getattr(runtime, "all_gather_to_dst", None), "gate"):
+            raise ValueError("SM-P2P all-gather does not support gated gathers")
+        call_kwargs["gate"] = gate
     if (
         source.is_cuda
         and torch.cuda.is_current_stream_capturing()
@@ -1053,9 +1059,9 @@ def _run_sm_p2p_all_gather(runtime, source: torch.Tensor, *, out: torch.Tensor, 
         runtime.all_gather_to_dst(source, **call_kwargs)
 
 
-def _exec_sm_p2p_all_gather(owner, source: torch.Tensor, output: torch.Tensor) -> None:
+def _exec_sm_p2p_all_gather(owner, source: torch.Tensor, output: torch.Tensor, *, gate=None) -> None:
     """Invoke a prepared SM-P2P PCIe all-gather, entering capture() when recording outside one."""
-    _run_sm_p2p_all_gather(owner.runtime, source, out=output, plan=owner.plan)
+    _run_sm_p2p_all_gather(owner.runtime, source, out=output, plan=owner.plan, gate=gate)
 
 
 def _island_row_shard(runtime):
@@ -2445,7 +2451,7 @@ def _gather_columns(source, output, handle, gate=None):
         runtime.all_gather(source, out=output, plan=owner.plan)
         return
     if owner.sm_p2p:
-        _exec_sm_p2p_all_gather(owner, source, output)
+        _exec_sm_p2p_all_gather(owner, source, output, gate=gate)
         return
     source, output = _gather_transport_view(source), _gather_transport_view(output)
     kwargs = {} if gate is None else {"gate": gate}
@@ -2762,7 +2768,7 @@ class PreparedAllGather:
             return
         self.sm_p2p = _sm_p2p_all_gather(runtime)
         if self.sm_p2p:
-            if has_gate:
+            if has_gate and not _accepts_keyword(getattr(runtime, "all_gather_to_dst", None), "gate"):
                 raise ValueError("SM-P2P all-gather does not support gated gathers")
             if (not runtime.should_all_gather(source)
                     or tuple(output.shape) != (runtime.world_size, *source.shape)
@@ -2770,12 +2776,18 @@ class PreparedAllGather:
                     or not output.is_contiguous()):
                 raise ValueError("SM-P2P all-gather requires contiguous aligned input within shard capacity "
                                  "and matching [world, *source] output")
+            self.gated = bool(has_gate)
+            call_q = {"inp": source, "out": output}
+            if self.gated:
+                call_q["has_gate"] = True
             self.plan = pcie.owner_plan(
-                pcie.owner_query_from_runtime(runtime, call={"inp": source, "out": output}),
+                pcie.owner_query_from_runtime(runtime, call=call_q),
                 runtime=runtime,
             )
+            one_gate = torch.ones((1,), dtype=torch.int32, device=source.device) if self.gated else None
+            prep_kw = {"inp": source, "out": output} if one_gate is None else {"inp": source, "out": output, "gate": one_gate}
             declare(session, (self.plan.request(name=name,
-                prepare_call=lambda state: pcie.owner_prepared_call(state, inp=source, out=output),
+                prepare_call=lambda state, kw=prep_kw: pcie.owner_prepared_call(state, **kw),
                 collective=pcie.owner_collective(runtime, key=name)),), coordinator=coordinator)
             self.handle = next(_HANDLES)
             _OWNERS[self.handle] = self
@@ -2870,7 +2882,7 @@ class PreparedAllGather:
             _all_gather(source, output, [*self.dependencies, *dependencies], self.handle)
         return output
 
-    def run_eager(self, source, output=None):
+    def run_eager(self, source, output=None, *, gate=None):
         """Gather on the current stream from inside another eager operation."""
         if output is None:
             output = self.output
@@ -2880,7 +2892,7 @@ class PreparedAllGather:
         if self.single:
             output.copy_(source)
         else:
-            _gather_columns(source, output, self.handle)
+            _gather_columns(source, output, self.handle, gate=gate if self.gated else None)
         return output
 
 
