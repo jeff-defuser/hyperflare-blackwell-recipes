@@ -181,6 +181,7 @@ def test_hybrid_mxfp8_nvfp4_load_experts_with_force_moe_decode_a16() -> None:
     loader.geometry = QWEN4_35B_GEOMETRY
     loader.shard = TensorParallelShard(0, 1)
     loader.force_moe_decode_a16 = True
+    loader.moe_prefill_activation = None
     loader.expert_scale_compression = None
     loader._require_open = lambda: None
     loader._sources = {
@@ -296,7 +297,13 @@ def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_h
     class _StopAfterCheck(RuntimeError):
         pass
 
-    def _run_load(quantization: dict[str, dict[str, object]], *, force_a16: bool = True, tiered_packer=None) -> None:
+    def _run_load(
+        quantization: dict[str, dict[str, object]],
+        *,
+        force_a16: bool = True,
+        tiered_packer=None,
+        tensors: dict[str, object] | None = None,
+    ) -> None:
         class _FakeLoader:
             def __init__(self, *_a, **_kw):
                 self.quantization = quantization
@@ -316,7 +323,7 @@ def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_h
         monkeypatch.setattr(qwen_decoder, "allocated_tensor_bytes", lambda _d: 0)
         monkeypatch.setattr(qwen_decoder, "create_model_tree", lambda _m: SimpleNamespace())
         monkeypatch.setattr(qwen_decoder, "QwenWeightLoader", _FakeLoader)
-        manifest = SimpleNamespace(tensors={}, geometry=QWEN4_35B_GEOMETRY)
+        manifest = SimpleNamespace(tensors=tensors or {}, geometry=QWEN4_35B_GEOMETRY)
         qwen_decoder.ModelWeights.load(
             manifest, torch.device("cuda", 0), force_moe_decode_a16=force_a16, tiered_packer=tiered_packer,
         )
@@ -332,8 +339,16 @@ def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_h
         f"model.language_model.layers.{i}.mlp.experts": {"quant_algo": "W4A16_NVFP4", "group_size": 16}
         for i in range(QWEN4_35B_GEOMETRY.num_hidden_layers)
     }
-    with pytest.raises(ValueError, match="calibrated W4A4 NVFP4 routed-expert layer"):
+    with pytest.raises(ValueError, match="calibrated W4A4 NVFP4 or calibrated W4A16_NVFP4 routed-expert layer"):
         _run_load(all_w4a16)
+
+    calibrated_w4a16_tensors = {
+        f"model.language_model.layers.0.mlp.experts.{e}.{proj}.input_scale": object()
+        for e in range(QWEN4_35B_GEOMETRY.num_experts)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    }
+    with pytest.raises(_StopAfterCheck):
+        _run_load(all_w4a16, tensors=calibrated_w4a16_tensors)
 
     hybrid = dict(all_mxfp8)
     hybrid["model.language_model.layers.0.mlp.experts"] = {"quant_algo": "NVFP4", "group_size": 16}

@@ -176,17 +176,16 @@ class ModelWeights:
                               language_model_only=language_model_only) as loader:
             if force_moe_decode_a16 or tiered_packer is not None:
                 from .weights import (
-                    decoder_routed_expert_specs,
-                    has_nvfp4_a4_routed_experts,
+                    has_force_moe_decode_a16_routed_experts,
                     require_uniform_decoder_routed_experts,
                 )
 
-                if force_moe_decode_a16 and not has_nvfp4_a4_routed_experts(
-                    decoder_routed_expert_specs(loader.quantization, loader.geometry)
+                if force_moe_decode_a16 and not has_force_moe_decode_a16_routed_experts(
+                    loader.quantization, loader.geometry, manifest.tensors
                 ):
                     raise ValueError(
-                        "force_moe_decode_a16 requires at least one calibrated W4A4 NVFP4 routed-expert layer; "
-                        "checkpoint has none"
+                        "force_moe_decode_a16 requires at least one calibrated W4A4 NVFP4 or "
+                        "calibrated W4A16_NVFP4 routed-expert layer; checkpoint has none"
                     )
                 if tiered_packer is not None:
                     require_uniform_decoder_routed_experts(loader.quantization, loader.geometry)
