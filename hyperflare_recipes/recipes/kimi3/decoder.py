@@ -510,6 +510,7 @@ class PreparedLatentMoE:
         self.up = prepare_projection(up_input, weights["latent_up"], buffer("output", hidden),
             session=session, name=name + ".latent_up", workspace=workspace).functional(session=session)
         self.expert_reduce = self.expert_rs = self.expert_a2a = None
+        self._concurrent_expert_rs_op = self._concurrent_expert_a2a_op = None
         if self.row_shard_prefill:
             expert_shard = declaration_tensor(
                 examples, "kimi.moe.expert_shard",
@@ -684,6 +685,7 @@ class PreparedLatentMoE:
                 moe_reserve_sms,
                 _collective_reserve_sms(rs_runtime),
                 _collective_reserve_sms(prefill_route_runtime),
+                _collective_reserve_sms(runtime) if self._concurrent_expert_a2a_op is not None else 0,
             )
         self.experts = PreparedRoutedExperts(latent_full, weights["experts"], routes.ids, routes.weights,
             expert_output_full, workspace=workspace, session=session, name=name + ".experts",
@@ -1150,7 +1152,7 @@ class PreparedDecoder:
                     required_sms = _collective_reserve_sms(getattr(expert_rs, "runtime", None))
                     for local_plan in next_in_plans:
                         workspace.register_parallel(expert_rs.plan, local_plan, reserve_sms=required_sms)
-                if isinstance(prev_mlp, PreparedLatentMoE) and prev_mlp.concurrent_expert_a2a is not None:
+                if isinstance(prev_mlp, PreparedLatentMoE) and getattr(prev_mlp, "concurrent_expert_a2a", None) is not None:
                     expert_a2a = prev_mlp.concurrent_expert_a2a.all_to_all
                     required_sms = _collective_reserve_sms(getattr(expert_a2a, "runtime", None))
                     for local_plan in next_in_plans:
