@@ -376,7 +376,26 @@ def _collective_reserve_sms(runtime) -> int:
                 f"SM-P2P all-gather runtime blocks must be a positive integer, got {blocks!r}"
             )
         return blocks
+    if _island_row_shard(runtime):
+        blocks = getattr(getattr(runtime, "island_rs", None), "blocks", None)
+        if isinstance(blocks, bool) or not isinstance(blocks, int) or blocks <= 0:
+            return 16
+        return min(blocks, 32)
     return 2
+
+
+_ISLAND_WS_RO_MIN_ROWS = 512
+
+
+def _island_row_shard_transport(
+    rows: int, *, concurrent: bool, transport: str | None
+) -> str | None:
+    """Default transport for island row-shard collectives (`ws_ro` at >= 512 rows)."""
+    if transport is not None:
+        return transport
+    if rows >= _ISLAND_WS_RO_MIN_ROWS:
+        return "ws_ro"
+    return "ce_local" if concurrent else None
 
 
 def _accepts_keyword(fn, name: str) -> bool:
@@ -1247,7 +1266,8 @@ class PreparedReduceScatter:
     """
 
     def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False,
-                 has_addend=False, piece_slice: tuple[int, int] | None = None):
+                 has_addend=False, piece_slice: tuple[int, int] | None = None,
+                 transport: str | None = None):
         import torch.distributed as dist
 
         if piece_slice is not None:
@@ -1319,7 +1339,10 @@ class PreparedReduceScatter:
                 raise ValueError("piece_slice is only supported for PCIe DMA reduce-scatter")
             from b12x.comm import pcie
 
-            plan_kwargs = {"transport": "ce_local"} if concurrent else {}
+            resolved_transport = _island_row_shard_transport(
+                source.shape[0], concurrent=concurrent, transport=transport
+            )
+            plan_kwargs = {"transport": resolved_transport} if resolved_transport is not None else {}
             self.plan = runtime.plan(source, operation="reduce_scatter", out=output, **plan_kwargs)
             ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
 
@@ -1568,7 +1591,8 @@ class PreparedGatherShards:
     participating rank declares the same operation name and enters preparation together.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False,
+                 transport: str | None = None):
         import torch.distributed as dist
 
         self.runtime, self.output = runtime, output
@@ -1631,7 +1655,10 @@ class PreparedGatherShards:
             from b12x.comm import pcie
 
             out_view = output.view(runtime.world_size, *source.shape)
-            plan_kwargs = {"transport": "ce_local"} if concurrent else {}
+            resolved_transport = _island_row_shard_transport(
+                output.shape[0], concurrent=concurrent, transport=transport
+            )
+            plan_kwargs = {"transport": resolved_transport} if resolved_transport is not None else {}
             self.plan = runtime.plan(source, operation="all_gather", out=out_view, **plan_kwargs)
             ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
 

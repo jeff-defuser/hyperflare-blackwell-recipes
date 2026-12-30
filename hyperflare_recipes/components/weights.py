@@ -229,7 +229,46 @@ def prepare_experts_weights(*, plan, weights, w4a8_weight_pack: str | None = Non
                 "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT and prepare_weights(..., w4a8_weight_pack=...) support"
             )
         kwargs["w4a8_weight_pack"] = resolved_pack
-    return _retain_prepared_workspace(moe.prepare_weights(plan=plan, weights=weights, **kwargs))
+    prepared = _retain_prepared_workspace(moe.prepare_weights(plan=plan, weights=weights, **kwargs))
+    _record_prepared_expert_numeric_tensors(prepared)
+    return prepared
+
+
+def _record_prepared_expert_numeric_tensors(root) -> None:
+    """Mark every weight-bearing tensor inside prepared MoE containers as pure numeric data."""
+    import torch
+    from ignition.preparation.rebuild_manifest import CONTAINER_FIELDS
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+    seen: set[int] = set()
+    stack = [root]
+    while stack:
+        obj = stack.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, torch.Tensor):
+            record_numeric_tensor(obj)
+            continue
+        if isinstance(obj, (tuple, list)):
+            stack.extend(obj)
+            continue
+        if isinstance(obj, dict):
+            stack.extend(obj.values())
+            continue
+        cls = type(obj)
+        fqn = f"{cls.__module__}.{cls.__qualname__}"
+        fields = CONTAINER_FIELDS.get(fqn) or CONTAINER_FIELDS.get(cls)
+        if fields is None:
+            for base in cls.__mro__[1:]:
+                bfqn = f"{base.__module__}.{base.__qualname__}"
+                fields = CONTAINER_FIELDS.get(bfqn) or CONTAINER_FIELDS.get(base)
+                if fields is not None:
+                    break
+        if fields is not None:
+            for field_name in fields:
+                if hasattr(obj, field_name):
+                    stack.append(getattr(obj, field_name))
 
 
 # Weight-bearing fields of external b12x containers. Every other field of these
