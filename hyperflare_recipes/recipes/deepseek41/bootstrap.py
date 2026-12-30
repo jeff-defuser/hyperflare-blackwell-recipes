@@ -845,12 +845,18 @@ class PreparationConfig(BasePreparationConfig):
                 else NON_AR_PACKED_PREFILL_MAX_TOKENS
             )
         )
+        candidates_kw = (
+            {"candidates": policy.prefill.packed_prefill_candidates}
+            if (policy is not None and policy.prefill.packed_prefill_candidates is not None)
+            else {}
+        )
         return _packed_prefill_shapes(
             enabled=self.packed_prefill,
             max_active=self.max_active,
             request_capacity=self.request_capacity,
             prefill_chunk_size=self.prefill_chunk_size,
             max_tokens=max_tokens,
+            **candidates_kw,
         )
 
     @property
@@ -3760,7 +3766,7 @@ def _prepare_rank_impl(
         if snapshots < 1:
             raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
         slots, blocks = config.request_capacity, config.context // page_tokens
-        execution_rows = slots * (max(config.speculative_widths) if config.dspark else 1)
+        execution_rows = slots
         state_rows = snapshots + execution_rows
         pages = (config.prefill_chunk_size + page_tokens - 1) // page_tokens + 2 * slots
         if config.kv_pages is not None:
