@@ -247,6 +247,27 @@ def test_qwen_moe_weights_load_gates_experts_a4_prefill_by_layer_format(monkeypa
     assert qwen_moe.QwenMoeWeights.load(loader_fallback, 0).experts_a4_prefill is False
     assert qwen_moe.QwenMoeWeights.load(loader_fallback, 16).experts_a4_prefill is True
 
+    # Calibrated ModelOpt W4A16_NVFP4 also enables experts_a4_prefill via layer_uses_a4_prefill fallback.
+    loader_calibrated_w4a16 = SimpleNamespace(
+        force_moe_decode_a16=True,
+        geometry=QWEN4_35B_GEOMETRY,
+        device=torch.device("cpu"),
+        shard=SimpleNamespace(world_size=1),
+        quantization={
+            "model.language_model.layers.0.mlp.experts": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
+            "model.language_model.layers.1.mlp.experts": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
+        },
+        _sources={
+            f"model.language_model.layers.0.mlp.experts.{e}.{proj}.input_scale": object()
+            for e in range(QWEN4_35B_GEOMETRY.num_experts)
+            for proj in ("gate_proj", "up_proj", "down_proj")
+        },
+        load_tensor=lambda _name, *, temporary=False: torch.zeros(1),
+        load_experts=lambda _layer, scale_scratch=None: "offloaded_scales",
+    )
+    assert qwen_moe.QwenMoeWeights.load(loader_calibrated_w4a16, 0).experts_a4_prefill is True
+    assert qwen_moe.QwenMoeWeights.load(loader_calibrated_w4a16, 1).experts_a4_prefill is False
+
     # On SM120 TP2, MXFP8 layers (layer > 0, experts_a4_prefill=False) must not load shared_replicated,
     # whereas NVFP4 A16 layers (experts_a4_prefill=True) do.
     replicated_calls = []
@@ -389,6 +410,22 @@ def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_h
                 geometry=QWEN4_35B_GEOMETRY,
                 mtp=True,
                 quantization={"mtp.layers.0.mlp.experts": {"quant_algo": "MXFP8", "group_size": 32}},
+            )
+        )
+
+    with pytest.raises(ValueError, match="unsupported expert format 'nvfp4_csf'"):
+        list(
+            _mlp(
+                "mtp.layers.0.mlp",
+                geometry=QWEN4_35B_GEOMETRY,
+                mtp=True,
+                quantization={
+                    "mtp.layers.0.mlp.experts": {
+                        "quant_algo": "NVFP4",
+                        "group_size": 16,
+                        "weight_scale_encoding": "csf_32x2_v1",
+                    }
+                },
             )
         )
 

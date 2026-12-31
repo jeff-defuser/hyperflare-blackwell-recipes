@@ -59,9 +59,25 @@ def require_uniform_decoder_routed_experts(
     return specs
 
 
-def has_nvfp4_a4_routed_experts(specs: frozenset[tuple[str, str]]) -> bool:
-    """Return True when at least one decoder layer has calibrated W4A4 NVFP4 routed experts."""
-    return any(fmt in _NVFP4_EXPERT_FORMATS and mode == "a4" for fmt, mode in specs)
+def _layer_supports_force_moe_decode_a16(
+    quantization: Mapping[str, object],
+    sources: Mapping[str, object] | None,
+    prefix: str,
+    ids: tuple[int, ...],
+) -> bool:
+    """Return True when ``prefix`` has calibrated W4A4 NVFP4 or calibrated ModelOpt W4A16_NVFP4 experts."""
+    from ignition.preparation.quantization import expert_format
+
+    fmt, mode = expert_format(quantization, prefix)
+    if fmt in _NVFP4_EXPERT_FORMATS and mode == "a4":
+        return True
+    return (
+        fmt == "nvfp4"
+        and mode == "a16"
+        and quantization.get(prefix, {}).get("storage") != "compressed_tensors"
+        and sources is not None
+        and _has_calibrated_nvfp4_expert_input_scales(sources, prefix, ids)
+    )
 
 
 def has_force_moe_decode_a16_routed_experts(
@@ -70,23 +86,13 @@ def has_force_moe_decode_a16_routed_experts(
     sources: Mapping[str, object] | None = None,
 ) -> bool:
     """Return True when at least one decoder layer supports ``force_moe_decode_a16``."""
-    from ignition.preparation.quantization import expert_format
-
     ids = tuple(range(geometry.num_experts))
-    for layer in range(geometry.num_hidden_layers):
-        prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
-        fmt, mode = expert_format(quantization, prefix)
-        if fmt in _NVFP4_EXPERT_FORMATS and mode == "a4":
-            return True
-        if (
-            fmt == "nvfp4"
-            and mode == "a16"
-            and quantization.get(prefix, {}).get("storage") != "compressed_tensors"
-            and sources is not None
-            and _has_calibrated_nvfp4_expert_input_scales(sources, prefix, ids)
-        ):
-            return True
-    return False
+    return any(
+        _layer_supports_force_moe_decode_a16(
+            quantization, sources, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts", ids
+        )
+        for layer in range(geometry.num_hidden_layers)
+    )
 
 
 def _expert_ids(
@@ -501,10 +507,13 @@ class QwenWeightLoader(DirectWeightLoader):
     def layer_uses_a4_prefill(self, layer: int) -> bool:
         if not self.force_moe_decode_a16 or getattr(self, "moe_prefill_activation", None) == "a16":
             return False
-        from ignition.preparation.quantization import expert_format
-
-        fmt, mode = expert_format(self.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
-        return fmt in _NVFP4_EXPERT_FORMATS and mode == "a4"
+        g = getattr(self, "geometry", QWEN38_GEOMETRY)
+        return _layer_supports_force_moe_decode_a16(
+            self.quantization,
+            getattr(self, "_sources", None),
+            f"{TEXT_PREFIX}.layers.{layer}.mlp.experts",
+            tuple(range(g.num_experts)),
+        )
 
     def load_experts(
         self, layer: int, *, expert_ids: Sequence[int] | None = None,
@@ -523,11 +532,8 @@ class QwenWeightLoader(DirectWeightLoader):
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
         fmt, mode = expert_format(self.quantization, prefix)
         compressed = self.quantization.get(prefix, {}).get("storage") == "compressed_tensors"
-        calibrated_w4a16 = (
-            fmt == "nvfp4"
-            and mode == "a16"
-            and not compressed
-            and _has_calibrated_nvfp4_expert_input_scales(self._sources, prefix, ids)
+        supports_force_a16 = _layer_supports_force_moe_decode_a16(
+            self.quantization, self._sources, prefix, ids
         )
         activation_options = {}
         use_a4_prefill = bool(
@@ -546,7 +552,7 @@ class QwenWeightLoader(DirectWeightLoader):
                 intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32),
             )
         if self.force_moe_decode_a16:
-            if fmt not in _NVFP4_EXPERT_FORMATS or (mode != "a4" and not calibrated_w4a16):
+            if not supports_force_a16:
                 raise ValueError(
                     "force_moe_decode_a16 requires calibrated W4A4 NVFP4 or calibrated W4A16_NVFP4 routed experts"
                 )

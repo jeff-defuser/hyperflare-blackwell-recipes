@@ -162,11 +162,6 @@ class ModelWeights:
             else (bool(include_replicated_row_shard) and not shard_hyperconnections)
         )
         layers = []
-        scale_scratch = (
-            allocate_expert_scale_scratch(device, shard=shard, geometry=g)
-            if expert_scale_compression == "csf"
-            else None
-        )
         with QwenWeightLoader(manifest, device, progress=progress, shard=shard,
                               force_moe_decode_a16=force_moe_decode_a16,
                               **({"moe_prefill_activation": moe_prefill_activation}
@@ -189,6 +184,11 @@ class ModelWeights:
                     )
                 if tiered_packer is not None:
                     require_uniform_decoder_routed_experts(loader.quantization, loader.geometry)
+            scale_scratch = (
+                allocate_expert_scale_scratch(device, shard=shard, geometry=g)
+                if expert_scale_compression == "csf"
+                else None
+            )
             def parameters(paths, extents=None, *, temporary=False):
                 for path, value in zip(paths, loader.load_tensors(paths, extents=extents, temporary=temporary), strict=True):
                     parent, _, attribute = path.rpartition(".")
