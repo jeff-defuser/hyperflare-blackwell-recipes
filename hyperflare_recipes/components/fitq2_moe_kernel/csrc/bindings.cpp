@@ -40,6 +40,8 @@ void fitq2_moe_forward_cuda(
     if (M == 0) {
         return;
     }
+    TORCH_CHECK(hidden_size > 0 && local_intermediate_size > 0 && num_experts > 0,
+                "hidden_size, local_intermediate_size, and num_experts must be positive");
     TORCH_CHECK(hidden_size % 128 == 0 && local_intermediate_size % 128 == 0,
                 "hidden_size and local_intermediate_size must be multiples of 128");
     TORCH_CHECK(gate_up_rot_in_log2 >= 0 && gate_up_rot_in_log2 <= 10,
@@ -57,6 +59,7 @@ void fitq2_moe_forward_cuda(
     TORCH_CHECK(topk_ids.dim() == 2 && topk_ids.size(0) == M && topk_weights.sizes() == topk_ids.sizes(),
                 "topk_ids and topk_weights must have shape [M, top_k]");
     const int top_k = static_cast<int>(topk_ids.size(1));
+    TORCH_CHECK(top_k > 0, "top_k must be positive");
 
     TORCH_CHECK(output.is_cuda() && output.device() == x.device() && output.is_contiguous() && output.scalar_type() == torch::kBFloat16,
                 "output must be contiguous CUDA BF16 [M, H]");
@@ -104,8 +107,9 @@ void fitq2_moe_forward_cuda(
 
     TORCH_CHECK(gate_up_in_signs_offset >= -1, "gate_up_in_signs_offset must be >= -1");
     if (gate_up_rot_in_log2 > 0 && gate_up_in_signs_offset >= 0) {
-        TORCH_CHECK(static_cast<size_t>(gate_up_in_signs_offset) < static_cast<size_t>(signs_slab.numel()),
-                    "gate_up_in_signs_offset exceeds signs_slab length");
+        const int64_t sign_words = hidden_size / 32;
+        TORCH_CHECK(gate_up_in_signs_offset <= static_cast<int64_t>(signs_slab.numel()) - sign_words,
+                    "gate_up_in_signs_offset + hidden_size/32 exceeds signs_slab length");
     }
     const uint32_t* shared_in_signs =
         (gate_up_rot_in_log2 > 0 && gate_up_in_signs_offset >= 0)
@@ -192,6 +196,8 @@ void fitq2_unpack_tile_cuda(
                 "out_u8 must be contiguous CUDA uint8[256]");
     TORCH_CHECK(out_u8.device() == stream_words.device(), "out_u8 must be on the same device as stream_words");
     TORCH_CHECK(code_id >= 0 && code_id < CODE_COUNT, "invalid code_id");
+    TORCH_CHECK(stream_words.numel() >= code_tile_words(static_cast<uint8_t>(code_id)),
+                "stream_words is too short for code_id ", code_id);
 
     c10::cuda::CUDAGuard guard(stream_words.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
