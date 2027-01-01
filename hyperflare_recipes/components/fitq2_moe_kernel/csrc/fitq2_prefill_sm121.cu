@@ -961,7 +961,9 @@ void launch_fitq2_bucket_routes(
     float* sorted_weights = reinterpret_cast<float*>(scratch_base + layout.prefill_sorted_weights_off);
     int32_t* total_tiles = reinterpret_cast<int32_t*>(scratch_base + layout.prefill_total_tiles_off);
 
-    cudaMemsetAsync(counts, 0, static_cast<size_t>(num_experts) * sizeof(int32_t), stream);
+    cudaError_t memset_err = cudaMemsetAsync(counts, 0, static_cast<size_t>(num_experts) * sizeof(int32_t), stream);
+    TORCH_CHECK(memset_err == cudaSuccess, "FITQ 2.0 cudaMemsetAsync(counts) failed: ",
+                cudaGetErrorString(memset_err));
     const int c_threads = 256;
     const int c_blocks = (total_slots + c_threads - 1) / c_threads;
     fitq2_prefill_count_kernel<<<c_blocks, c_threads, 0, stream>>>(

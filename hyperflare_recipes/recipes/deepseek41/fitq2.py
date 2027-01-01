@@ -252,9 +252,7 @@ def parse_and_verify_fitq2_manifest(
             raise ValueError(f"FITQ 2.0 manifest {manifest_path} is trimmed ({meta.get('trim')})")
 
     a8_bs = meta.get("a8_block_size", 128)
-    if a8_bs is not None and (
-        isinstance(a8_bs, bool) or not isinstance(a8_bs, int) or a8_bs != 128
-    ):
+    if isinstance(a8_bs, bool) or not isinstance(a8_bs, int) or a8_bs != 128:
         raise ValueError(
             f"FITQ 2.0 kernels require meta.a8_block_size=128, got {a8_bs!r} in {manifest_path}"
         )

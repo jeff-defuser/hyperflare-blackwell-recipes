@@ -426,12 +426,13 @@ class TestFitq2HostConformance(unittest.TestCase):
             parsed = fitq2_mod.parse_and_verify_fitq2_manifest(mpath)
             self.assertEqual(parsed["meta"]["signature"], sig)
 
-            # a8_block_size != 128 must be rejected (kernels hardcode 128).
-            bad_bs = json.loads(json.dumps(manifest))
-            bad_bs["meta"]["a8_block_size"] = 64
-            mpath.write_bytes(_sign_manifest(bad_bs))
-            with self.assertRaisesRegex(ValueError, "a8_block_size=128"):
-                fitq2_mod.parse_and_verify_fitq2_manifest(mpath)
+            # a8_block_size != 128 (including explicit null) must be rejected (kernels hardcode 128).
+            for bad_value in (64, None):
+                bad_bs = json.loads(json.dumps(manifest))
+                bad_bs["meta"]["a8_block_size"] = bad_value
+                mpath.write_bytes(_sign_manifest(bad_bs))
+                with self.assertRaisesRegex(ValueError, "a8_block_size=128"):
+                    fitq2_mod.parse_and_verify_fitq2_manifest(mpath)
 
             # resolve_fitq2_source fails closed for an unsupported world size when a sidecar exists.
             sidecar = Path(td) / "fitq2_experts"

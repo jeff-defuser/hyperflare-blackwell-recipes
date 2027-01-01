@@ -50,26 +50,26 @@ void fitq2_moe_forward_cuda(
         TORCH_CHECK(hidden_size % blk_size == 0,
                     "hidden_size must be divisible by max(128, 1 << gate_up_rot_in_log2)");
     }
-    TORCH_CHECK(topk_ids.is_cuda() && topk_ids.is_contiguous() && topk_ids.scalar_type() == torch::kInt32,
+    TORCH_CHECK(topk_ids.is_cuda() && topk_ids.device() == x.device() && topk_ids.is_contiguous() && topk_ids.scalar_type() == torch::kInt32,
                 "topk_ids must be contiguous CUDA int32 [M, top_k]");
-    TORCH_CHECK(topk_weights.is_cuda() && topk_weights.is_contiguous() && topk_weights.scalar_type() == torch::kFloat32,
+    TORCH_CHECK(topk_weights.is_cuda() && topk_weights.device() == x.device() && topk_weights.is_contiguous() && topk_weights.scalar_type() == torch::kFloat32,
                 "topk_weights must be contiguous CUDA float32 [M, top_k]");
     TORCH_CHECK(topk_ids.dim() == 2 && topk_ids.size(0) == M && topk_weights.sizes() == topk_ids.sizes(),
                 "topk_ids and topk_weights must have shape [M, top_k]");
     const int top_k = static_cast<int>(topk_ids.size(1));
 
-    TORCH_CHECK(output.is_cuda() && output.is_contiguous() && output.scalar_type() == torch::kBFloat16,
+    TORCH_CHECK(output.is_cuda() && output.device() == x.device() && output.is_contiguous() && output.scalar_type() == torch::kBFloat16,
                 "output must be contiguous CUDA BF16 [M, H]");
     TORCH_CHECK(output.sizes() == x.sizes(), "output shape must match x");
-    TORCH_CHECK(stream_slab.is_cuda() && stream_slab.is_contiguous() && stream_slab.element_size() == 4,
+    TORCH_CHECK(stream_slab.is_cuda() && stream_slab.device() == x.device() && stream_slab.is_contiguous() && stream_slab.element_size() == 4,
                 "stream_slab must be contiguous CUDA 32-bit slab");
-    TORCH_CHECK(s_row_slab.is_cuda() && s_row_slab.is_contiguous() && s_row_slab.scalar_type() == torch::kFloat32,
+    TORCH_CHECK(s_row_slab.is_cuda() && s_row_slab.device() == x.device() && s_row_slab.is_contiguous() && s_row_slab.scalar_type() == torch::kFloat32,
                 "s_row_slab must be contiguous CUDA float32 slab");
-    TORCH_CHECK(signs_slab.is_cuda() && signs_slab.is_contiguous() && signs_slab.element_size() == 4,
+    TORCH_CHECK(signs_slab.is_cuda() && signs_slab.device() == x.device() && signs_slab.is_contiguous() && signs_slab.element_size() == 4,
                 "signs_slab must be contiguous CUDA 32-bit slab");
-    TORCH_CHECK(descs.is_cuda() && descs.is_contiguous() && descs.nbytes() >= num_experts * 2 * sizeof(Fitq2MatrixDesc),
+    TORCH_CHECK(descs.is_cuda() && descs.device() == x.device() && descs.is_contiguous() && descs.nbytes() >= num_experts * 2 * sizeof(Fitq2MatrixDesc),
                 "descs must be contiguous CUDA buffer holding 2*num_experts Fitq2MatrixDesc entries");
-    TORCH_CHECK(scratch.is_cuda() && scratch.is_contiguous() && scratch.scalar_type() == torch::kUInt8,
+    TORCH_CHECK(scratch.is_cuda() && scratch.device() == x.device() && scratch.is_contiguous() && scratch.scalar_type() == torch::kUInt8,
                 "scratch must be contiguous CUDA uint8 buffer");
 
     const bool run_prefill = (M > static_cast<int>(prefill_threshold));
@@ -102,6 +102,11 @@ void fitq2_moe_forward_cuda(
     const uint32_t* signs_ptr = reinterpret_cast<const uint32_t*>(signs_slab.data_ptr());
     const Fitq2MatrixDesc* desc_ptr = reinterpret_cast<const Fitq2MatrixDesc*>(descs.data_ptr());
 
+    TORCH_CHECK(gate_up_in_signs_offset >= -1, "gate_up_in_signs_offset must be >= -1");
+    if (gate_up_rot_in_log2 > 0 && gate_up_in_signs_offset >= 0) {
+        TORCH_CHECK(static_cast<size_t>(gate_up_in_signs_offset) < static_cast<size_t>(signs_slab.numel()),
+                    "gate_up_in_signs_offset exceeds signs_slab length");
+    }
     const uint32_t* shared_in_signs =
         (gate_up_rot_in_log2 > 0 && gate_up_in_signs_offset >= 0)
             ? (signs_ptr + gate_up_in_signs_offset)

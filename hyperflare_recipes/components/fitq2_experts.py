@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
+
 from hyperflare_recipes.components.fitq2_moe_kernel import (
     DEFAULT_PREFILL_THRESHOLD,
     required_scratch_bytes,
@@ -403,6 +405,8 @@ class PreparedFitq2RoutedExperts:
                 self.scratch = torch.empty((self.scratch_nbytes,), dtype=torch.uint8, device=source.device)
             return self._run_op(source, ids, weights, output, self.scratch)
 
+        if output is not None:
+            raise ValueError("output argument is only supported for functional FITQ 2.0 experts")
         x = self.source if source is None else source
         r_ids = self.ids if ids is None else ids
         r_weights = self.weights if weights is None else weights
