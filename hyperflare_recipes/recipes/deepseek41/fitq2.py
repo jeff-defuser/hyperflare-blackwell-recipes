@@ -181,7 +181,7 @@ def compute_v2_weights_sha256(
 
 
 def verify_manifest_signature(manifest_bytes: bytes, declared_signature: str) -> None:
-    """Verify FITQ 2.0 ``meta.signature`` over canonical ``fitq_manifest.json`` bytes."""
+    """Verify the unkeyed zero-slot SHA-256 self-consistency digest in ``meta.signature``."""
     if not isinstance(declared_signature, str) or len(declared_signature) != 64:
         raise ValueError(f"FITQ 2.0 manifest has invalid meta.signature: {declared_signature!r}")
     try:
@@ -195,13 +195,13 @@ def verify_manifest_signature(manifest_bytes: bytes, declared_signature: str) ->
     match = slots[0]
     zeroed = manifest_bytes[: match.start(1)] + b"0" * 64 + manifest_bytes[match.end(1) :]
     computed = hashlib.sha256(zeroed).hexdigest()
-    if computed != declared_signature:
+    if computed != declared_signature.lower():
         raise ValueError(
             f"FITQ 2.0 manifest signature mismatch: computed={computed}, declared={declared_signature}"
         )
 
 
-_MANIFEST_CACHE: dict[tuple[str, int, int, bool], dict[str, Any]] = {}
+_MANIFEST_CACHE: dict[tuple[str, int, int, int, bool], dict[str, Any]] = {}
 
 
 def parse_and_verify_fitq2_manifest(
@@ -209,9 +209,15 @@ def parse_and_verify_fitq2_manifest(
     *,
     allow_partial: bool = False,
 ) -> dict[str, Any]:
-    """Load and cryptographically validate a FITQ 2.0 ``fitq_manifest.json`` file."""
+    """Load and verify the integrity digests of a FITQ 2.0 ``fitq_manifest.json`` file."""
     st = manifest_path.stat()
-    cache_key = (str(manifest_path.resolve()), int(st.st_size), int(st.st_mtime_ns), bool(allow_partial))
+    cache_key = (
+        str(manifest_path.resolve()),
+        int(st.st_ino),
+        int(st.st_size),
+        int(st.st_mtime_ns),
+        bool(allow_partial),
+    )
     cached = _MANIFEST_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -269,17 +275,21 @@ def parse_and_verify_fitq2_manifest(
                 raise ValueError(f"FITQ 2.0 tensor {name!r} has illegal code={code!r}")
 
     sig = meta.get("signature")
-    if sig is not None:
-        verify_manifest_signature(raw_bytes, sig)
+    if not isinstance(sig, str):
+        raise ValueError(f"FITQ 2.0 manifest {manifest_path} missing required meta.signature digest")
+    verify_manifest_signature(raw_bytes, sig)
 
     tensor_sha = meta.get("tensor_sha256")
     weights_sha = meta.get("weights_sha256")
-    if isinstance(tensor_sha, dict) and isinstance(weights_sha, str):
-        computed_wsha = compute_v2_weights_sha256(tensor_sha, tensors)
-        if computed_wsha != weights_sha:
-            raise ValueError(
-                f"FITQ 2.0 meta.weights_sha256 mismatch: computed={computed_wsha}, declared={weights_sha}"
-            )
+    if not isinstance(tensor_sha, dict) or not isinstance(weights_sha, str) or len(weights_sha) != 64:
+        raise ValueError(
+            f"FITQ 2.0 manifest {manifest_path} missing required meta.tensor_sha256 / meta.weights_sha256"
+        )
+    computed_wsha = compute_v2_weights_sha256(tensor_sha, tensors)
+    if computed_wsha != weights_sha:
+        raise ValueError(
+            f"FITQ 2.0 meta.weights_sha256 mismatch: computed={computed_wsha}, declared={weights_sha}"
+        )
 
     _MANIFEST_CACHE[cache_key] = manifest
     return manifest
@@ -899,11 +909,6 @@ def load_ds41_fitq2_experts(
         record_numeric_tensor(t)
 
     # Drop clean page cache and any small transient CUDA allocations on unified-memory GPUs (GB10).
-    if layer == DS41_NUM_LAYERS - 1:
-        _MANIFEST_CACHE.clear()
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
     manifest = parse_and_verify_fitq2_manifest(source.manifest_path, allow_partial=source.is_partial)
     meta = manifest["meta"]
     names_meta = meta.get("names") or {}
@@ -923,6 +928,11 @@ def load_ds41_fitq2_experts(
     shard_paths = tuple(
         source.root_dir / str(shards[sidx]["file"]) for sidx in sorted(used_shards)
     )
+    if layer == DS41_NUM_LAYERS - 1:
+        _MANIFEST_CACHE.clear()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     release_integrated_page_cache(shard_paths, device=device)
 
     return Fitq2PreparedExperts(

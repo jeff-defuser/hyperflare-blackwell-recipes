@@ -19,6 +19,7 @@ void fitq2_moe_forward_cuda(
     const torch::Tensor& stream_slab,
     const torch::Tensor& s_row_slab,
     const torch::Tensor& signs_slab,
+    const torch::Tensor& gate_up_in_signs,
     const torch::Tensor& descs,
     torch::Tensor& scratch,
     torch::Tensor& output,
@@ -26,7 +27,6 @@ void fitq2_moe_forward_cuda(
     int64_t local_intermediate_size,
     int64_t num_experts,
     int64_t gate_up_rot_in_log2,
-    int64_t gate_up_in_signs_offset,
     double swiglu_limit,
     double routed_scaling_factor,
     bool use_a16_decode,
@@ -105,16 +105,15 @@ void fitq2_moe_forward_cuda(
     const uint32_t* signs_ptr = reinterpret_cast<const uint32_t*>(signs_slab.data_ptr());
     const Fitq2MatrixDesc* desc_ptr = reinterpret_cast<const Fitq2MatrixDesc*>(descs.data_ptr());
 
-    TORCH_CHECK(gate_up_in_signs_offset >= -1, "gate_up_in_signs_offset must be >= -1");
-    if (gate_up_rot_in_log2 > 0 && gate_up_in_signs_offset >= 0) {
-        const int64_t sign_words = hidden_size / 32;
-        TORCH_CHECK(gate_up_in_signs_offset <= static_cast<int64_t>(signs_slab.numel()) - sign_words,
-                    "gate_up_in_signs_offset + hidden_size/32 exceeds signs_slab length");
+    const uint32_t* shared_in_signs = nullptr;
+    if (gate_up_rot_in_log2 > 0 && gate_up_in_signs.numel() > 0) {
+        TORCH_CHECK(gate_up_in_signs.is_cuda() && gate_up_in_signs.device() == x.device()
+                        && gate_up_in_signs.is_contiguous() && gate_up_in_signs.element_size() == 4,
+                    "gate_up_in_signs must be contiguous CUDA 32-bit tensor on the same device as x");
+        TORCH_CHECK(static_cast<int64_t>(gate_up_in_signs.numel()) == hidden_size / 32,
+                    "gate_up_in_signs length must equal hidden_size/32");
+        shared_in_signs = reinterpret_cast<const uint32_t*>(gate_up_in_signs.data_ptr());
     }
-    const uint32_t* shared_in_signs =
-        (gate_up_rot_in_log2 > 0 && gate_up_in_signs_offset >= 0)
-            ? (signs_ptr + gate_up_in_signs_offset)
-            : nullptr;
 
     // Stage 0: Layer-shared input sign + FWHT + block-128 A8 (or A16) prep.
     launch_fitq2_fwht_act(
@@ -308,10 +307,10 @@ TORCH_LIBRARY_FRAGMENT(flare, m) {
     m.def(
         "fitq2_moe_forward("
         "Tensor x, Tensor topk_ids, Tensor topk_weights, "
-        "Tensor stream_slab, Tensor s_row_slab, Tensor signs_slab, Tensor descs, "
+        "Tensor stream_slab, Tensor s_row_slab, Tensor signs_slab, Tensor gate_up_in_signs, Tensor descs, "
         "Tensor(a!) scratch, Tensor(b!) output, "
         "int hidden_size, int local_intermediate_size, int num_experts, "
-        "int gate_up_rot_in_log2, int gate_up_in_signs_offset, "
+        "int gate_up_rot_in_log2, "
         "float swiglu_limit, float routed_scaling_factor, "
         "bool use_a16_decode, int prefill_threshold) -> ()"
     );
@@ -332,9 +331,9 @@ TORCH_LIBRARY_IMPL(flare, CUDA, m) {
 namespace fitq2 {
 void fitq2_moe_forward_meta(
     const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
-    const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
+    const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
     torch::Tensor&, torch::Tensor&,
-    int64_t, int64_t, int64_t, int64_t, int64_t, double, double, bool, int64_t
+    int64_t, int64_t, int64_t, int64_t, double, double, bool, int64_t
 ) {}
 void fitq2_unpack_tile_meta(const torch::Tensor&, int64_t, torch::Tensor&) {}
 void fitq2_fwht_a8_meta(

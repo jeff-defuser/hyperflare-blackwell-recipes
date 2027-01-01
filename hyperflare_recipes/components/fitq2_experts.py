@@ -47,12 +47,14 @@ class Fitq2PreparedExperts:
     kernel_cache: str = ""
     _is_fitq2_experts: bool = True
     has_csf_blocks: bool = False
-    # Fixed-shape 1-element offset-0 views sharing each persistent slab's exact data_ptr().
+    # Fixed-shape offset-0 head views sharing each persistent slab's exact data_ptr(), plus a
+    # fixed-shape [hidden_size // 32] view for shared gate_up input signs on rotated layers.
     # Passing these into the AOT-compiled custom op lets one compiled layer template serve
     # all 40 MoE layers even though variable-bitrate FITQ 2.0 stream_slab lengths differ per layer.
     stream_slab_head: Any = None
     s_row_slab_head: Any = None
     signs_slab_head: Any = None
+    gate_up_in_signs: Any = None
 
     def __post_init__(self) -> None:
         if self.stream_slab_head is None and self.stream_slab is not None:
@@ -61,6 +63,18 @@ class Fitq2PreparedExperts:
             object.__setattr__(self, "s_row_slab_head", self.s_row_slab[:1])
         if self.signs_slab_head is None and self.signs_slab is not None:
             object.__setattr__(self, "signs_slab_head", self.signs_slab[:1])
+        if self.gate_up_in_signs is None and self.signs_slab is not None:
+            if self.gate_up_rot_in_log2 > 0 and self.gate_up_in_signs_offset >= 0:
+                sign_words = int(self.hidden_size) // 32
+                off = int(self.gate_up_in_signs_offset)
+                if off + sign_words > int(self.signs_slab.numel()):
+                    raise ValueError(
+                        f"gate_up_in_signs_offset={off} + hidden_size//32={sign_words} "
+                        f"exceeds signs_slab length {int(self.signs_slab.numel())}"
+                    )
+                object.__setattr__(self, "gate_up_in_signs", self.signs_slab[off : off + sign_words])
+            else:
+                object.__setattr__(self, "gate_up_in_signs", self.signs_slab[:0])
 
     @property
     def intermediate_size(self) -> int:
@@ -103,6 +117,7 @@ def _ensure_fitq2_exec_op() -> None:
         stream_slab: torch.Tensor,
         s_row_slab: torch.Tensor,
         signs_slab: torch.Tensor,
+        gate_up_in_signs: torch.Tensor,
         descs: torch.Tensor,
         scratch: torch.Tensor,
         output: torch.Tensor,
@@ -110,14 +125,19 @@ def _ensure_fitq2_exec_op() -> None:
         local_intermediate_size: int,
         num_experts: int,
         gate_up_rot_in_log2: int,
-        gate_up_in_signs_offset: int,
         swiglu_limit: float,
         routed_scaling_factor: float,
         use_a16_decode: bool,
         prefill_threshold: int,
         kernel_cache: str,
     ) -> None:
-        if kernel_cache:
+        op = getattr(torch.ops.flare, "fitq2_moe_forward", None)
+        if op is None:
+            if not kernel_cache:
+                raise RuntimeError(
+                    "flare::fitq2_moe_forward is not registered; initialize FITQ 2.0 kernels with a "
+                    "non-empty kernel_cache before serving"
+                )
             mod = init_fitq2_kernel(kernel_cache)
             mod.fitq2_moe_forward(
                 x,
@@ -126,6 +146,7 @@ def _ensure_fitq2_exec_op() -> None:
                 stream_slab,
                 s_row_slab,
                 signs_slab,
+                gate_up_in_signs,
                 descs,
                 scratch,
                 output,
@@ -133,38 +154,32 @@ def _ensure_fitq2_exec_op() -> None:
                 local_intermediate_size,
                 num_experts,
                 gate_up_rot_in_log2,
-                gate_up_in_signs_offset,
                 swiglu_limit,
                 routed_scaling_factor,
                 use_a16_decode,
                 prefill_threshold,
             )
-        else:
-            if not hasattr(torch.ops.flare, "fitq2_moe_forward"):
-                raise RuntimeError(
-                    "flare::fitq2_moe_forward is not registered; initialize FITQ 2.0 kernels with a "
-                    "non-empty kernel_cache before serving"
-                )
-            torch.ops.flare.fitq2_moe_forward(
-                x,
-                topk_ids,
-                topk_weights,
-                stream_slab,
-                s_row_slab,
-                signs_slab,
-                descs,
-                scratch,
-                output,
-                hidden_size,
-                local_intermediate_size,
-                num_experts,
-                gate_up_rot_in_log2,
-                gate_up_in_signs_offset,
-                swiglu_limit,
-                routed_scaling_factor,
-                use_a16_decode,
-                prefill_threshold,
-            )
+            return
+        op(
+            x,
+            topk_ids,
+            topk_weights,
+            stream_slab,
+            s_row_slab,
+            signs_slab,
+            gate_up_in_signs,
+            descs,
+            scratch,
+            output,
+            hidden_size,
+            local_intermediate_size,
+            num_experts,
+            gate_up_rot_in_log2,
+            swiglu_limit,
+            routed_scaling_factor,
+            use_a16_decode,
+            prefill_threshold,
+        )
 
     @_fitq2_moe_exec.register_fake
     def _fake_fitq2_moe_exec(
@@ -174,6 +189,7 @@ def _ensure_fitq2_exec_op() -> None:
         stream_slab,
         s_row_slab,
         signs_slab,
+        gate_up_in_signs,
         descs,
         scratch,
         output,
@@ -181,7 +197,6 @@ def _ensure_fitq2_exec_op() -> None:
         local_intermediate_size,
         num_experts,
         gate_up_rot_in_log2,
-        gate_up_in_signs_offset,
         swiglu_limit,
         routed_scaling_factor,
         use_a16_decode,
@@ -309,13 +324,20 @@ class PreparedFitq2RoutedExperts:
         if isinstance(workspace, ScratchArena):
             workspace.reserve(self.scratch_nbytes)
 
+        source_device = source.device
+
         def finalize():
+            if self.output is None:
+                return
             if isinstance(workspace, ScratchArena):
-                self.scratch = workspace.views(((self.scratch_nbytes,), torch.uint8))[0]
+                if getattr(workspace, "nbytes", 0) >= self.scratch_nbytes:
+                    self.scratch = workspace.views(((self.scratch_nbytes,), torch.uint8))[0]
+                else:
+                    self.scratch = torch.empty((self.scratch_nbytes,), dtype=torch.uint8, device=source_device)
             elif isinstance(workspace, torch.Tensor) and workspace.numel() >= self.scratch_nbytes:
                 self.scratch = workspace.view(torch.uint8)[: self.scratch_nbytes]
             else:
-                self.scratch = torch.empty((self.scratch_nbytes,), dtype=torch.uint8, device=source.device)
+                self.scratch = torch.empty((self.scratch_nbytes,), dtype=torch.uint8, device=source_device)
 
         register_finalizer(session, finalize, workspace=workspace)
 
@@ -325,7 +347,7 @@ class PreparedFitq2RoutedExperts:
 
         if self.output is not None:
             self.output_layout = (tuple(self.output.shape), self.output.stride(), self.output.dtype)
-            self.output = self.output_source = self.source = None
+            self.output = self.output_source = self.source = self.ids = self.weights = None
             if self.router is not None:
                 self.router.functional(session=session)
             register_finalizer(session, self._finalize_functional, workspace=self.preparation_arena)
@@ -352,6 +374,7 @@ class PreparedFitq2RoutedExperts:
             ex.stream_slab_head,
             ex.s_row_slab_head,
             ex.signs_slab_head,
+            ex.gate_up_in_signs,
             ex.descs,
             scratch,
             output,
@@ -359,7 +382,6 @@ class PreparedFitq2RoutedExperts:
             int(ex.local_intermediate_size),
             int(ex.num_experts),
             int(ex.gate_up_rot_in_log2),
-            int(ex.gate_up_in_signs_offset),
             float(ex.swiglu_limit),
             1.0,
             bool(ex.use_a16_decode),
@@ -401,9 +423,8 @@ class PreparedFitq2RoutedExperts:
                 or output.device != source.device
             ):
                 raise ValueError("caller-provided expert output must match prepared output_layout and device")
-            if self.scratch is None:
-                self.scratch = torch.empty((self.scratch_nbytes,), dtype=torch.uint8, device=source.device)
-            return self._run_op(source, ids, weights, output, self.scratch)
+            scratch = torch.empty((self.scratch_nbytes,), dtype=torch.uint8, device=source.device)
+            return self._run_op(source, ids, weights, output, scratch)
 
         if output is not None:
             raise ValueError("output argument is only supported for functional FITQ 2.0 experts")

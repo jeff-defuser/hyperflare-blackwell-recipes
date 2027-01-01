@@ -402,6 +402,21 @@ class TestFitq2HostConformance(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fitq2_mod.parse_and_verify_fitq2_manifest(mpath)
 
+            # Missing meta.signature or meta.weights_sha256 must fail closed
+            no_sig = json.loads(_sign_manifest(json.loads(json.dumps(base))).decode("ascii"))
+            del no_sig["meta"]["signature"]
+            mpath.write_text(json.dumps(no_sig), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "meta.signature"):
+                fitq2_mod.parse_and_verify_fitq2_manifest(mpath)
+
+            no_wsha = json.loads(json.dumps(base))
+            no_wsha["meta"]["signature"] = "0" * 64
+            zeroed = json.dumps(no_wsha, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+            no_wsha["meta"]["signature"] = hashlib.sha256(zeroed).hexdigest()
+            mpath.write_bytes(json.dumps(no_wsha, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii"))
+            with self.assertRaisesRegex(ValueError, "weights_sha256"):
+                fitq2_mod.parse_and_verify_fitq2_manifest(mpath)
+
     def test_manifest_strict_a8_kind_and_world_size_validation(self) -> None:
         """Manifest validation must fail closed on non-128 block size, unsupported expert kinds,
         unsupported world sizes, and accept whitespace-formatted JSON signatures."""
@@ -769,11 +784,43 @@ class TestFitq2Sm121CudaParity(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._cache_dir = tempfile.TemporaryDirectory()
-        fitq2_kernel_mod.initialize(Path(cls._cache_dir.name), check_spills=True)
+        fitq2_kernel_mod.initialize(Path(cls._cache_dir.name))
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls._cache_dir.cleanup()
+
+    def test_real_nvcc_zero_ptxas_spills(self) -> None:
+        """Compile all three CUDA translation units with --ptxas-options=-v and enforce 0 B spills."""
+        import shutil
+        import torch
+
+        from torch.utils.cpp_extension import include_paths
+
+        nvcc = shutil.which("nvcc")
+        if nvcc is None:
+            self.skipTest("nvcc not found on PATH")
+        major, minor = torch.cuda.get_device_capability()
+        arch_suffix = "a" if (major, minor) in ((9, 0), (10, 0), (12, 0), (12, 1)) else ""
+        gencode = f"-gencode=arch=compute_{major}{minor}{arch_suffix},code=sm_{major}{minor}{arch_suffix}"
+        torch_includes = [f"-I{inc}" for inc in include_paths()]
+        with tempfile.TemporaryDirectory() as td:
+            logs: list[str] = []
+            for cu_name in ("fitq2_fwht_act.cu", "fitq2_decode_sm121.cu", "fitq2_prefill_sm121.cu"):
+                res = subprocess.run(
+                    [
+                        nvcc, "-c", "-O3", "-std=c++20", "-lineinfo",
+                        "--ptxas-options=-v", "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",
+                        gencode, f"-I{CSRC_DIR}", *torch_includes, str(CSRC_DIR / cu_name),
+                        "-o", str(Path(td) / f"{cu_name}.o"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"nvcc failed on {cu_name}:\n{res.stderr}")
+                logs.append(res.stdout + "\n" + res.stderr)
+            parsed = fitq2_kernel_mod.verify_zero_ptxas_spills("\n".join(logs))
+            self.assertGreater(len(parsed), 0, "expected ptxas kernel spill entries from nvcc --ptxas-options=-v")
 
     def test_compile_zero_spill_and_15_code_unpack_gpu(self) -> None:
         import torch
@@ -907,10 +954,17 @@ class TestFitq2Sm121CudaParity(unittest.TestCase):
             sl2_0 = fitq2_mod.pack_fitq2_layer_numpy(src2, layer=0, rank=0, world_size=2, hidden_size=H, global_intermediate_size=I_global, num_experts=E)
             sl2_1 = fitq2_mod.pack_fitq2_layer_numpy(src2, layer=0, rank=1, world_size=2, hidden_size=H, global_intermediate_size=I_global, num_experts=E)
 
+            def _gate_up_in_signs_view(sl, signs_d):
+                if sl.gate_up_rot_in_log2 > 0 and sl.gate_up_in_signs_offset >= 0:
+                    off = int(sl.gate_up_in_signs_offset)
+                    return signs_d[off : off + H // 32]
+                return signs_d[:0]
+
             def _run_gpu(sl, x_t, ids_t, w_t, *, use_a16: bool, prefill_threshold: int):
                 stream_d = torch.from_numpy(sl.stream_slab.view(np.int32)).cuda()
                 srow_d = torch.from_numpy(sl.s_row_slab).cuda()
                 signs_d = torch.from_numpy(sl.signs_slab.view(np.int32)).cuda()
+                gu_signs_d = _gate_up_in_signs_view(sl, signs_d)
                 descs_d = torch.from_numpy(sl.descs).cuda()
                 nbytes = fitq2_kernel_mod.required_scratch_bytes(
                     x_t.shape[0], H, sl.local_intermediate_size, E, top_k,
@@ -919,9 +973,9 @@ class TestFitq2Sm121CudaParity(unittest.TestCase):
                 scratch_d = torch.empty((nbytes,), dtype=torch.uint8, device="cuda")
                 out_d = torch.empty_like(x_t)
                 torch.ops.flare.fitq2_moe_forward(
-                    x_t, ids_t, w_t, stream_d, srow_d, signs_d, descs_d, scratch_d, out_d,
+                    x_t, ids_t, w_t, stream_d, srow_d, signs_d, gu_signs_d, descs_d, scratch_d, out_d,
                     H, sl.local_intermediate_size, E,
-                    sl.gate_up_rot_in_log2, sl.gate_up_in_signs_offset,
+                    sl.gate_up_rot_in_log2,
                     10.0, 1.0, use_a16, prefill_threshold,
                 )
                 torch.cuda.synchronize()
@@ -962,6 +1016,7 @@ class TestFitq2Sm121CudaParity(unittest.TestCase):
             stream_d = torch.from_numpy(sl1.stream_slab.view(np.int32)).cuda()
             srow_d = torch.from_numpy(sl1.s_row_slab).cuda()
             signs_d = torch.from_numpy(sl1.signs_slab.view(np.int32)).cuda()
+            gu_signs_d = _gate_up_in_signs_view(sl1, signs_d)
             descs_d = torch.from_numpy(sl1.descs).cuda()
             for x_g, ids_g, w_g, y_ref in (
                 (x_d[:1].contiguous(), ids_d[:1].contiguous(), w_d[:1].contiguous(),
@@ -975,13 +1030,68 @@ class TestFitq2Sm121CudaParity(unittest.TestCase):
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g):
                     torch.ops.flare.fitq2_moe_forward(
-                        x_g, ids_g, w_g, stream_d, srow_d, signs_d, descs_d, scratch_d, out_g,
-                        H, I_global, E, sl1.gate_up_rot_in_log2, sl1.gate_up_in_signs_offset,
+                        x_g, ids_g, w_g, stream_d, srow_d, signs_d, gu_signs_d, descs_d, scratch_d, out_g,
+                        H, I_global, E, sl1.gate_up_rot_in_log2,
                         10.0, 1.0, False, 96,
                     )
                 g.replay()
                 torch.cuda.synchronize()
                 self.assertTrue(torch.equal(out_g, y_ref), f"CUDA graph mismatch at M={m_g}")
+
+            # 4. End-to-end production wrapper path: Fitq2PreparedExperts -> PreparedFitq2RoutedExperts -> flare::fitq2_moe_exec
+            # Covers rotated layers (signs_slab_head.numel()==1 + fixed-shape gate_up_in_signs), non-empty kernel_cache,
+            # functional-mode non-caching scratch, and CUDA graph capture/replay through the wrapper.
+            if str(REPO_ROOT) not in sys.path:
+                sys.path.insert(0, str(REPO_ROOT))
+            from hyperflare_recipes.components.fitq2_experts import Fitq2PreparedExperts, PreparedFitq2RoutedExperts
+
+            experts_wrap = Fitq2PreparedExperts(
+                layer=0, rank=0, world_size=1, num_experts=E, hidden_size=H,
+                local_intermediate_size=I_global, top_k=top_k, swiglu_limit=10.0,
+                gate_up_rot_in_log2=sl1.gate_up_rot_in_log2,
+                gate_up_in_signs_offset=sl1.gate_up_in_signs_offset,
+                stream_slab=stream_d, s_row_slab=srow_d, signs_slab=signs_d, descs=descs_d,
+                use_a16_decode=False, prefill_threshold=96,
+                kernel_cache=self._cache_dir.name,
+            )
+            self.assertEqual(experts_wrap.signs_slab_head.numel(), 1)
+            self.assertEqual(tuple(experts_wrap.gate_up_in_signs.shape), (H // 32,))
+
+            # Exercise PreparedFitq2RoutedExperts directly in functional mode (matching PreparedLayer).
+            prepared_wrap = PreparedFitq2RoutedExperts.__new__(PreparedFitq2RoutedExperts)
+            prepared_wrap.experts = experts_wrap
+            prepared_wrap.output = None
+            prepared_wrap.output_source = None
+            prepared_wrap.source = None
+            prepared_wrap.router = None
+            prepared_wrap.scratch = None
+            prepared_wrap.output_layout = (tuple(x_d.shape), x_d.stride(), x_d.dtype)
+            prepared_wrap.scratch_nbytes = fitq2_kernel_mod.required_scratch_bytes(
+                int(x_d.shape[0]), H, I_global, E, top_k, include_prefill=False, include_a16=False,
+            )
+            y_wrap_eager = prepared_wrap(x_d, ids_d, w_d)
+            torch.cuda.synchronize()
+            self.assertIsNone(prepared_wrap.scratch, "functional mode must not cache scratch on self")
+            self.assertTrue(torch.equal(y_wrap_eager, y_dec_tp1), "wrapper eager output mismatch")
+
+            # CUDA graph capture through PreparedFitq2RoutedExperts + cached initialize() check.
+            out_wrap_g = torch.empty_like(x_d)
+            g_wrap = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_wrap):
+                # Cached initialize() must succeed inside CUDA graph capture.
+                fitq2_kernel_mod.initialize(Path(self._cache_dir.name))
+                prepared_wrap(x_d, ids_d, w_d, output=out_wrap_g)
+            g_wrap.replay()
+            torch.cuda.synchronize()
+            self.assertIsNone(prepared_wrap.scratch, "functional CUDA graph capture must not cache scratch on self")
+            self.assertTrue(torch.equal(out_wrap_g, y_dec_tp1), "wrapper CUDA graph output mismatch")
+
+            # Uncached initialize() during CUDA graph capture must fail closed.
+            with tempfile.TemporaryDirectory() as cold_cache:
+                g_cold = torch.cuda.CUDAGraph()
+                with self.assertRaisesRegex(RuntimeError, "before CUDA graph capture"):
+                    with torch.cuda.graph(g_cold):
+                        fitq2_kernel_mod.initialize(Path(cold_cache))
 
 
 if __name__ == "__main__":

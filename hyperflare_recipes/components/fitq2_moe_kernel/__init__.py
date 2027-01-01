@@ -23,7 +23,8 @@ __all__ = [
 DEFAULT_PREFILL_THRESHOLD = 128
 DECODE_BM = 8
 PREFILL_BM = 128
-_LOADED: dict[str, object] = {}
+_LOADED: dict[tuple[str, int, int], object] = {}
+_RESOLVED_KEYS: dict[str, str] = {}
 
 _PTXAS_FUNC_RE = re.compile(r"Compiling entry function '([^']+)'")
 _PTXAS_SPILL_RE = re.compile(
@@ -128,9 +129,13 @@ def verify_zero_ptxas_spills(build_log: str) -> list[tuple[str, int, int, int]]:
     return parsed
 
 
-def initialize(kernel_cache: Path | str, *, check_spills: bool = True, device=None):
+def initialize(kernel_cache: Path | str, *, device=None):
     """Compile or load the cached FITQ 2.0 MoE CUDA extension before CUDA graph capture."""
-    key = str(Path(kernel_cache).resolve())
+    raw_key = str(kernel_cache)
+    key = _RESOLVED_KEYS.get(raw_key)
+    if key is None:
+        key = str(Path(kernel_cache).resolve())
+        _RESOLVED_KEYS[raw_key] = key
 
     import torch
 
@@ -141,15 +146,11 @@ def initialize(kernel_cache: Path | str, *, check_spills: bool = True, device=No
         raise ValueError(f"FITQ 2.0 MoE kernels require a CUDA device, got {target!r}")
     if target is not None and target.index is None:
         target = torch.device("cuda", torch.cuda.current_device())
-    if target is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("FITQ 2.0 MoE kernels must be compiled before CUDA graph capture")
-        major, minor = torch.cuda.get_device_capability()
-    else:
-        with torch.cuda.device(target):
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("FITQ 2.0 MoE kernels must be compiled before CUDA graph capture")
-            major, minor = torch.cuda.get_device_capability(target)
+    major, minor = (
+        torch.cuda.get_device_capability()
+        if target is None
+        else torch.cuda.get_device_capability(target)
+    )
     if (major, minor) not in ((9, 0), (10, 0), (12, 0), (12, 1)):
         raise ValueError(
             f"FITQ 2.0 MoE kernels require SM90 / SM100 / SM120 / SM121 GPU, got sm_{major}{minor}"
@@ -158,19 +159,22 @@ def initialize(kernel_cache: Path | str, *, check_spills: bool = True, device=No
     cached = _LOADED.get(load_key)
     if cached is not None:
         return cached
-    mod = _build(Path(key), major, minor, check_spills=check_spills)
+    if target is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("FITQ 2.0 MoE kernels must be compiled before CUDA graph capture")
+    else:
+        with torch.cuda.device(target):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("FITQ 2.0 MoE kernels must be compiled before CUDA graph capture")
+    mod = _build(Path(key), major, minor)
     _LOADED[load_key] = mod
     return mod
 
 
 @cache
-def _build(kernel_cache: Path, major: int, minor: int, *, check_spills: bool = True):
+def _build(kernel_cache: Path, major: int, minor: int):
     import torch
     from torch.utils.cpp_extension import load
-
-    # check_spills is kept for API compatibility. The ptxas zero-spill gate is enforced by
-    # parse_ptxas_spills()/verify_zero_ptxas_spills() in dedicated tests/build checks.
-    del check_spills
 
     root = Path(__file__).parent
     csrc_dir = root / "csrc"

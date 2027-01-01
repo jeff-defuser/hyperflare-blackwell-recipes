@@ -51,9 +51,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   multi-GPU topologies and `--enable-offload` coexistence smoke are tracked in
   `docs/TODO.txt`).
 - **FITQ 2.0 sidecars (`fitq2_experts/`):** A snapshot-local `fitq2_experts/fitq_manifest.json`
-  (signed FITQ 2.0 manifest, `a8_block_size=128`) plus its referenced safetensors shards
-  provides native FITQ 2.0 routed-expert weights. Routed-expert-only sidecars may omit unreferenced
-  shards (for example Engram tables) while keeping the signed manifest; validation checks only the
+  (integrity-checked via unkeyed SHA-256 `meta.signature` and `meta.weights_sha256` digests,
+  `a8_block_size=128`) plus its referenced safetensors shards provides native FITQ 2.0
+  routed-expert weights. Routed-expert-only sidecars may omit unreferenced shards (for example
+  Engram tables) while keeping the manifest integrity digests intact; validation checks only the
   shards referenced by routed-expert tensors and their `sign_in`/`sign_out` vectors. Supported tensor
   kinds for routed experts are `packed` (15 FITQ 2.0 codes) and `plain8`; unsupported kinds fail
   closed. Supported tensor-parallel topologies are TP1, TP2, TP3, and TP6 on SM120/SM121
